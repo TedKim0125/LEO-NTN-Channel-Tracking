@@ -1,0 +1,479 @@
+"""Full Reproduction of Paper 2 (Darya & Abdallah, IEEE WCL 2026) on OpenNTN + Sionna 2.
+
+Reproduces Fig. 1(a), Fig. 1(b), Fig. 1(c), runtime benchmarks, and the BB-Kalman (B>=1)
+comparison interface + downstream 16-QAM SER evaluation using OpenNTN 3GPP TR 38.811
+NTN-CDL-C + Sionna 2 OFDM/16-QAM.
+
+Usage:
+    python -m leo_channel_tracking.run_project --stage paper2 --mode quick --device auto
+    python -m leo_channel_tracking.run_project --stage paper2 --mode full --device auto
+    python -m leo_channel_tracking.doppler_aided.exp_paper2 --mode quick --backend paper2_analytic
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import platform
+import time
+from pathlib import Path
+from typing import Dict
+
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+import matplotlib.gridspec as gridspec
+import numpy as np
+import torch
+
+import openntn
+import sionna.phy
+
+from .config import Paper2Config
+from .estimators import (
+    Paper2Estimators,
+    compute_doppler_mae,
+    compute_nmse,
+    estimate_doppler_cb,
+    estimate_doppler_esprit,
+    kalman_beamspace_tracker,
+)
+from .openntn_channel import OpenNTNPaper2Channel
+
+RESULTS_DIR = Path(__file__).resolve().parents[2] / "results" / "paper2"
+
+
+def _resolve_device(req: str) -> str:
+    if req == "auto":
+        return "cuda:0" if torch.cuda.is_available() else "cpu"
+    return req
+
+
+def _sync(device: str) -> None:
+    if str(device).startswith("cuda") and torch.cuda.is_available():
+        torch.cuda.synchronize()
+
+
+def _symbol_error_rate(x_true: torch.Tensor, x_hat: torch.Tensor) -> float:
+    return float(((x_true - x_hat).abs() > 1e-3).float().mean().item())
+
+
+def _hard_16qam(y_tilde_d: torch.Tensor, h_d: torch.Tensor, sig2: torch.Tensor, xi: torch.Tensor) -> torch.Tensor:
+    y64 = y_tilde_d.to(torch.complex128)
+    h64 = h_d.to(torch.complex128)
+    s2 = sig2.to(torch.float64)[:, None]
+    xi64 = xi.to(torch.complex128)
+    x_eq = (h64.conj() / (h64.abs().square() + s2)) * y64
+    idx = (x_eq[:, :, None] - xi64[None, None, :]).abs().argmin(dim=-1)
+    return xi64[idx].to(y_tilde_d.dtype)
+
+
+def run_reproduction(
+    cfg: Paper2Config,
+    device: str,
+    num_frames: int,
+    batch_size: int,
+    seed: int,
+    out_dir: Path,
+) -> Dict[str, np.ndarray]:
+    """Run all Paper 2 experiments and generate publication-quality figures & tables."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    num_batches = max(1, (num_frames + batch_size - 1) // batch_size)
+    total_frames = num_batches * batch_size
+    total_links = total_frames * cfg.num_ut
+
+    print("=" * 78)
+    print(f"Paper 2 Reproduction on OpenNTN ({cfg.channel_backend}) + Sionna 2")
+    print(f"Device={device} | M={cfg.upa_mx}x{cfg.upa_my}={cfg.num_rx_ant} UPA, K={cfg.num_ut} UTs | "
+          f"S={cfg.num_pilots}, S_tot={cfg.frame_length}, 16-QAM")
+    print(f"T_sd={cfg.ofdm_symbol_duration_s*1e6:.2f} us, Nyquist={cfg.nyquist_doppler_hz/1e3:.2f} kHz | "
+          f"Monte Carlo={total_frames} frames ({total_links} UT links) / SNR")
+    print("=" * 78)
+
+    ch = OpenNTNPaper2Channel(cfg, device=device, seed=seed)
+    est = Paper2Estimators(
+        cfg.num_pilots, cfg.frame_length, cfg.ofdm_symbol_duration_s, ch.xi_16qam, device=device
+    )
+
+    snr_list = list(cfg.snr_db_list)
+    n_snr = len(snr_list)
+    n_em = cfg.num_em_iters
+
+    # Accumulators
+    nmse_pb = np.zeros(n_snr)
+    nmse_dd = np.zeros(n_snr)
+    nmse_em = np.zeros(n_snr)
+    nmse_kf1 = np.zeros(n_snr)
+    nmse_ga1 = np.zeros(n_snr)
+    nmse_bb = {B: np.zeros(n_snr) for B in cfg.kalman_block_sizes}
+    nmse_kf_da = {B: np.zeros(n_snr) for B in (1, 2, 5)}  # Doppler-aided Kalman ablation
+
+    mae_pb = np.zeros(n_snr)
+    mae_dd = np.zeros(n_snr)
+    mae_em = np.zeros(n_snr)
+    mae_cb = np.zeros(n_snr)
+    mae_esp = np.zeros(n_snr)
+
+    ser_perf = np.zeros(n_snr)
+    ser_pb = np.zeros(n_snr)
+    ser_kf1 = np.zeros(n_snr)
+    ser_dd = np.zeros(n_snr)
+    ser_em = np.zeros(n_snr)
+
+    em_conv = {s_db: np.zeros(n_em) for s_db in cfg.em_conv_snr_db}
+
+    # Pre-sample OpenNTN channel batches so all SNRs & methods evaluate on shared geometries
+    batches = [ch.sample_batch(batch_size) for _ in range(num_batches)]
+    nu_refs = [
+        est.reference_doppler(b.h_true.reshape(-1, cfg.frame_length)) for b in batches
+    ]
+
+    # Timing accumulators (ms per 10-UT frame) at SNR = 5 dB
+    t_dd_ms, t_em1_ms, t_kf1_ms, t_bb3_ms = 0.0, 0.0, 0.0, 0.0
+    t_cnt = 0
+
+    for s_idx, snr_db in enumerate(snr_list):
+        is_conv_snr = snr_db in em_conv
+        is_time_snr = abs(snr_db - 5.0) < 1e-6
+
+        for b_idx, batch in enumerate(batches):
+            N = batch.h_true.shape[0] * batch.h_true.shape[1]
+            h_ref = batch.h_true.reshape(N, cfg.frame_length)
+            xp = batch.x_pilots.reshape(N, cfg.num_pilots)
+            xd = batch.x_data.reshape(N, cfg.num_data_symbols)
+            nu_ref = nu_refs[b_idx]
+
+            yt, s2 = ch.add_awgn_and_decouple(batch, snr_db)
+            yf = yt.reshape(N, cfg.frame_length)
+            s2f = s2.reshape(N)
+
+            # Stage 1: PB-MMSE + Phase-Time LS Doppler + Future CSI Prediction
+            st1 = est.stage1_pb_mmse(yf, xp, s2f)
+
+            # Stage 2A: DD-MMSE + Legendre Regularization
+            _sync(device)
+            t0 = time.perf_counter()
+            res_dd = est.stage2_dd_mmse(yf, xp, st1, s2f)
+            _sync(device)
+            if is_time_snr:
+                t_dd_ms += (time.perf_counter() - t0) * 1e3 / batch_size
+
+            # Stage 2B: Soft-Decision EM + Legendre Regularization
+            _sync(device)
+            t0 = time.perf_counter()
+            res_em = est.stage2_em(yf, xp, st1, s2f, num_iters=n_em, record_history=is_conv_snr)
+            _sync(device)
+            if is_time_snr:
+                t_em1_ms += (time.perf_counter() - t0) * 1e3 / (batch_size * n_em)
+
+            # Paper 1 [4] SB-Kalman (B=1) & GA-Kalman (B=1) + BB-Kalman (B>1) interface
+            _sync(device)
+            t0 = time.perf_counter()
+            res_kf1 = kalman_beamspace_tracker(
+                yf, xp, xd, st1, s2f, ch.xi_16qam, cfg.ofdm_symbol_duration_s,
+                block_size=1, mode="dd_kalman", doppler_aided_a=False,
+            )
+            _sync(device)
+            if is_time_snr:
+                t_kf1_ms += (time.perf_counter() - t0) * 1e3 / batch_size
+
+            res_ga1 = kalman_beamspace_tracker(
+                yf, xp, xd, st1, s2f, ch.xi_16qam, cfg.ofdm_symbol_duration_s,
+                block_size=1, mode="ga_kalman", doppler_aided_a=False,
+            )
+
+            # BB-Kalman (B >= 1) sweep
+            nmse_bb[1][s_idx] += compute_nmse(h_ref, res_kf1.h_hat_all) / num_batches
+            for B in cfg.kalman_block_sizes:
+                if B == 1:
+                    continue
+                _sync(device)
+                t0 = time.perf_counter()
+                res_b = kalman_beamspace_tracker(
+                    yf, xp, xd, st1, s2f, ch.xi_16qam, cfg.ofdm_symbol_duration_s,
+                    block_size=B, mode="dd_kalman", doppler_aided_a=False,
+                )
+                _sync(device)
+                if is_time_snr and B == 3:
+                    t_bb3_ms += (time.perf_counter() - t0) * 1e3 / batch_size
+                nmse_bb[B][s_idx] += compute_nmse(h_ref, res_b.h_hat_all) / num_batches
+
+            # Doppler-aided Kalman ablation (feeding Stage-1 nu_pb into A_sym)
+            for B in nmse_kf_da:
+                res_da = kalman_beamspace_tracker(
+                    yf, xp, xd, st1, s2f, ch.xi_16qam, cfg.ofdm_symbol_duration_s,
+                    block_size=B, mode="dd_kalman", doppler_aided_a=True,
+                )
+                nmse_kf_da[B][s_idx] += compute_nmse(h_ref, res_da.h_hat_all) / num_batches
+
+            if is_time_snr:
+                t_cnt += 1
+
+            # Doppler Baselines: CB [7] & ESPRIT [5]
+            nu_cb = estimate_doppler_cb(st1.h_pilot_mmse, cfg.ofdm_symbol_duration_s)
+            nu_esp = estimate_doppler_esprit(st1.h_pilot_mmse, cfg.ofdm_symbol_duration_s)
+
+            # Accumulate NMSE & MAE
+            nmse_pb[s_idx] += compute_nmse(h_ref, st1.h_pred_all) / num_batches
+            nmse_dd[s_idx] += compute_nmse(h_ref, res_dd.h_hat_all) / num_batches
+            nmse_em[s_idx] += compute_nmse(h_ref, res_em.h_hat_all) / num_batches
+            nmse_kf1[s_idx] += compute_nmse(h_ref, res_kf1.h_hat_all) / num_batches
+            nmse_ga1[s_idx] += compute_nmse(h_ref, res_ga1.h_hat_all) / num_batches
+
+            mae_pb[s_idx] += compute_doppler_mae(nu_ref, st1.nu_hat_hz, cfg.ofdm_symbol_duration_s) / num_batches
+            mae_dd[s_idx] += compute_doppler_mae(nu_ref, res_dd.nu_hat_hz, cfg.ofdm_symbol_duration_s) / num_batches
+            mae_em[s_idx] += compute_doppler_mae(nu_ref, res_em.nu_hat_hz, cfg.ofdm_symbol_duration_s) / num_batches
+            mae_cb[s_idx] += compute_doppler_mae(nu_ref, nu_cb, cfg.ofdm_symbol_duration_s) / num_batches
+            mae_esp[s_idx] += compute_doppler_mae(nu_ref, nu_esp, cfg.ofdm_symbol_duration_s) / num_batches
+
+            if is_conv_snr and res_em.h_iter_history is not None:
+                for it_idx, h_it in enumerate(res_em.h_iter_history):
+                    em_conv[snr_db][it_idx] += compute_nmse(h_ref, h_it) / num_batches
+
+            # Downstream 16-QAM uncoded SER
+            yd = yf[:, cfg.num_pilots :]
+            x_hat_perf = _hard_16qam(yd, h_ref[:, cfg.num_pilots :], s2f, ch.xi_16qam)
+            x_hat_pb = _hard_16qam(yd, st1.h_pred_all[:, cfg.num_pilots :], s2f, ch.xi_16qam)
+            x_hat_kf1 = _hard_16qam(yd, res_kf1.h_hat_all[:, cfg.num_pilots :], s2f, ch.xi_16qam)
+            x_hat_dd = _hard_16qam(yd, res_dd.h_hat_all[:, cfg.num_pilots :], s2f, ch.xi_16qam)
+            x_hat_em = _hard_16qam(yd, res_em.h_hat_all[:, cfg.num_pilots :], s2f, ch.xi_16qam)
+            ser_perf[s_idx] += _symbol_error_rate(xd, x_hat_perf) / num_batches
+            ser_pb[s_idx] += _symbol_error_rate(xd, x_hat_pb) / num_batches
+            ser_kf1[s_idx] += _symbol_error_rate(xd, x_hat_kf1) / num_batches
+            ser_dd[s_idx] += _symbol_error_rate(xd, x_hat_dd) / num_batches
+            ser_em[s_idx] += _symbol_error_rate(xd, x_hat_em) / num_batches
+
+        print(
+            f"  SNR={snr_db:5.1f} dB | NMSE: KF1={nmse_kf1[s_idx]:.4f}, PB={nmse_pb[s_idx]:.4f}, "
+            f"DD={nmse_dd[s_idx]:.4f}, EM={nmse_em[s_idx]:.4f}, GA={nmse_ga1[s_idx]:.4f} | "
+            f"MAE(Hz): ESP={mae_esp[s_idx]:6.1f}, PB={mae_pb[s_idx]:5.1f}, CB={mae_cb[s_idx]:5.1f}, "
+            f"DD={mae_dd[s_idx]:5.1f}, EM={mae_em[s_idx]:4.1f}"
+        )
+
+    t_dd_ms /= max(t_cnt, 1)
+    t_em1_ms /= max(t_cnt, 1)
+    t_kf1_ms /= max(t_cnt, 1)
+    t_bb3_ms /= max(t_cnt, 1)
+    print(
+        f"\n  Runtime per 10-UT frame ({device}): DD-MMSE={t_dd_ms:.3f} ms, "
+        f"EM (1 iter)={t_em1_ms:.3f} ms, SB-Kalman (B=1)={t_kf1_ms:.3f} ms, BB-Kalman (B=3)={t_bb3_ms:.3f} ms"
+    )
+
+    # =========================================================================
+    # Figure 1: Exact Paper 2 Fig. 1(a), (b), (c) Layout
+    # =========================================================================
+    snr_arr = np.asarray(snr_list)
+    iters = np.arange(1, n_em + 1)
+
+    fig = plt.figure(figsize=(12.6, 8.6), dpi=180)
+    gs = gridspec.GridSpec(2, 2, height_ratios=[0.95, 1.15], hspace=0.32, wspace=0.26)
+
+    # Panel (a): EM Convergence (spans top row)
+    ax_a = fig.add_subplot(gs[0, :])
+    conv_styles = {
+        0.0: ("#1f77b4", "-o", "SNR = 0 dB"),
+        5.0: ("#2ca02c", "--s", "SNR = 5 dB"),
+        10.0: ("#c00000", "-.^", "SNR = 10 dB"),
+    }
+    for s_db in cfg.em_conv_snr_db:
+        c, fmt, lbl = conv_styles.get(s_db, ("#333333", "-o", f"SNR = {s_db:.0f} dB"))
+        ax_a.semilogy(iters, em_conv[s_db], fmt, color=c, lw=2.2, ms=6.0, label=lbl)
+    ax_a.set_xticks(iters)
+    ax_a.set_xlabel(r"EM iterations ($\iota$)")
+    ax_a.set_ylabel("Channel NMSE")
+    ax_a.set_ylim(1e-4, 1.0)
+    ax_a.set_title("(a) EM Estimator Convergence vs. Iterations (OpenNTN NTN-CDL-C, 16x16 UPA, K=10)")
+    ax_a.grid(True, which="both", linestyle="--", alpha=0.45)
+    ax_a.legend(fontsize=9.2, ncol=3, loc="upper right")
+
+    # Panel (b): Channel Estimation NMSE vs. SNR
+    ax_b = fig.add_subplot(gs[1, 0])
+    ax_b.semilogy(snr_arr, nmse_kf1, color="#555555", ls="--", marker="x", lw=2.0, ms=6.0, label="Kalman [4] (SB, B=1)")
+    ax_b.semilogy(snr_arr, nmse_pb, color="#c00000", ls="-.", marker="^", lw=2.0, ms=5.8, label="PB-MMSE (Stage 1)")
+    ax_b.semilogy(snr_arr, nmse_dd, color="#1f77b4", ls="-", marker="o", lw=2.2, ms=5.8, label="DD-MMSE (Alg. 1)")
+    ax_b.semilogy(snr_arr, nmse_em, color="#000000", ls="-", marker="s", lw=2.4, ms=6.0, label="EM (Alg. 2, 10 iters)")
+    ax_b.semilogy(snr_arr, nmse_ga1, color="#0b6623", ls=":", marker="d", lw=2.2, ms=5.8, label="GA-Kalman (B=1)")
+    ax_b.set_xlabel("SNR (dB)")
+    ax_b.set_ylabel("Channel NMSE")
+    ax_b.set_ylim(1e-4, 1.0)
+    ax_b.set_title("(b) Channel Estimation NMSE vs. SNR")
+    ax_b.grid(True, which="both", linestyle="--", alpha=0.45)
+    ax_b.legend(fontsize=8.3, loc="lower left")
+
+    # Panel (c): Doppler Estimation MAE vs. SNR
+    ax_c = fig.add_subplot(gs[1, 1])
+    ax_c.semilogy(snr_arr, mae_esp, color="#7f7f7f", ls="--", marker="v", lw=2.0, ms=5.8, label="ESPRIT [5]")
+    ax_c.semilogy(snr_arr, mae_pb, color="#c00000", ls="-.", marker="^", lw=2.0, ms=5.8, label="PB-MMSE (Stage 1)")
+    ax_c.semilogy(snr_arr, mae_cb, color="#9467bd", ls=":", marker="*", lw=2.2, ms=7.2, label="CB [7]")
+    ax_c.semilogy(snr_arr, mae_dd, color="#1f77b4", ls="-", marker="o", lw=2.2, ms=5.8, label="DD-MMSE (Alg. 1)")
+    ax_c.semilogy(snr_arr, mae_em, color="#000000", ls="-", marker="s", lw=2.4, ms=6.0, label="EM (Alg. 2)")
+    ax_c.set_xlabel("SNR (dB)")
+    ax_c.set_ylabel("Doppler Estimation MAE (Hz)")
+    ax_c.set_ylim(1.0, 2e4)
+    ax_c.set_title("(c) Doppler Estimation MAE vs. SNR")
+    ax_c.grid(True, which="both", linestyle="--", alpha=0.45)
+    ax_c.legend(fontsize=8.3, loc="lower left")
+
+    fig.suptitle(
+        f"Paper 2 Reproduction on OpenNTN ({cfg.channel_backend}) + Sionna 2 — "
+        f"Uncompensated LEO Doppler (2 GHz, 600 km, 16x16 UPA, K=10)",
+        fontsize=11.8, fontweight="bold", y=0.985,
+    )
+    fig.savefig(out_dir / "paper2_fig1_reproduction.png", dpi=180, bbox_inches="tight")
+    plt.close(fig)
+
+    # =========================================================================
+    # Figure 2: BB-Kalman (B=1 vs B>1) Interface Check + 16-QAM SER & Runtime
+    # =========================================================================
+    fig2, axes = plt.subplots(1, 2, figsize=(13.6, 5.2), dpi=180)
+
+    # Panel (a): SB/BB-Kalman B>=1 comparison + Doppler-aided ablation vs Paper 2 EM
+    bb_styles = {
+        1: ("#555555", "--", "x", "SB-Kalman Uncomp. (B=1)"),
+        2: ("#d62728", ":", "v", "BB-Kalman Uncomp. (B=2)"),
+        3: ("#ff7f0e", ":", "^", "BB-Kalman Uncomp. (B=3)"),
+        5: ("#8c564b", ":", "p", "BB-Kalman Uncomp. (B=5)"),
+    }
+    for B in cfg.kalman_block_sizes:
+        c, ls, mk, lbl = bb_styles.get(B, ("#333333", ":", "o", f"BB-Kalman (B={B})"))
+        axes[0].semilogy(snr_arr, nmse_bb[B], linestyle=ls, marker=mk, color=c, lw=1.9, ms=5.5, label=lbl)
+    axes[0].semilogy(snr_arr, nmse_kf_da[1], color="#17becf", ls="-.", marker="d", lw=2.1, ms=5.5,
+                     label="Doppler-Aided SB-Kalman (B=1)")
+    axes[0].semilogy(snr_arr, nmse_kf_da[2], color="#9467bd", ls="-.", marker="o", lw=1.9, ms=5.2,
+                     label="Doppler-Aided BB-Kalman (B=2)")
+    axes[0].semilogy(snr_arr, nmse_dd, color="#1f77b4", ls="-", marker="o", lw=2.2, ms=5.5, label="Paper 2 DD-MMSE")
+    axes[0].semilogy(snr_arr, nmse_em, color="#000000", ls="-", marker="s", lw=2.4, ms=5.8, label="Paper 2 EM")
+    axes[0].set_title("(a) BB-Kalman Interface Check (B=1 vs. B>1) & Doppler-Aided Ablation")
+    axes[0].set_xlabel("SNR (dB)")
+    axes[0].set_ylabel("Channel NMSE")
+    axes[0].set_ylim(1e-4, 1.5)
+    axes[0].grid(True, which="both", linestyle="--", alpha=0.45)
+    axes[0].legend(fontsize=7.6, loc="lower left")
+
+    # Panel (b): Downstream 16-QAM Uncoded SER vs. SNR + Runtime box
+    axes[1].semilogy(snr_arr, np.clip(ser_perf, 1e-6, 1.0), "k-.", marker="o", lw=2.2, ms=5.5, label="Perfect CSI (16-QAM)")
+    axes[1].semilogy(snr_arr, np.clip(ser_kf1, 1e-6, 1.0), color="#555555", ls="--", marker="x", lw=2.0, ms=6.0, label="Kalman [4] (B=1)")
+    axes[1].semilogy(snr_arr, np.clip(ser_pb, 1e-6, 1.0), color="#c00000", ls="-.", marker="^", lw=2.0, ms=5.8, label="PB-MMSE (Stage 1)")
+    axes[1].semilogy(snr_arr, np.clip(ser_dd, 1e-6, 1.0), color="#1f77b4", ls="-", marker="o", lw=2.2, ms=5.8, label="DD-MMSE (Alg. 1)")
+    axes[1].semilogy(snr_arr, np.clip(ser_em, 1e-6, 1.0), color="#000000", ls="-", marker="s", lw=2.4, ms=6.0, label="EM (Alg. 2)")
+    axes[1].set_title("(b) Downstream 16-QAM Uncoded Symbol Error Rate (SER)")
+    axes[1].set_xlabel("SNR (dB)")
+    axes[1].set_ylabel("Uncoded 16-QAM SER")
+    axes[1].set_ylim(1e-5, 1.0)
+    axes[1].grid(True, which="both", linestyle="--", alpha=0.45)
+    axes[1].legend(fontsize=8.3, loc="lower left")
+    axes[1].text(
+        0.97, 0.96,
+        f"Runtime / 10-UT frame ({device}):\n"
+        f"DD-MMSE: {t_dd_ms:.2f} ms\n"
+        f"EM (1 iter): {t_em1_ms:.2f} ms\n"
+        f"SB-Kalman (B=1): {t_kf1_ms:.2f} ms\n"
+        f"BB-Kalman (B=3): {t_bb3_ms:.2f} ms",
+        transform=axes[1].transAxes, ha="right", va="top", fontsize=8.0,
+        bbox=dict(boxstyle="round,pad=0.38", facecolor="#f7f9fc", edgecolor="#bbbbbb"),
+    )
+
+    fig2.suptitle(
+        "Paper 2 Extended Analysis: BB-Kalman (B>=1) Interface, Doppler-Aided Ablation & 16-QAM SER",
+        fontsize=11.6, fontweight="bold", y=0.985,
+    )
+    plt.tight_layout(rect=[0.0, 0.0, 1.0, 0.94])
+    fig2.savefig(out_dir / "paper2_fig2_bb_kalman_and_ser.png", dpi=180)
+    plt.close(fig2)
+
+    # =========================================================================
+    # Save CSV, Markdown Summary & NPZ
+    # =========================================================================
+    csv_lines = [
+        "snr_db,nmse_kalman_b1,nmse_pb_mmse,nmse_dd_mmse,nmse_em,nmse_ga_kalman,nmse_bb_b2,nmse_bb_b3,"
+        "mae_esprit_hz,mae_pb_hz,mae_cb_hz,mae_dd_hz,mae_em_hz,ser_perf,ser_kf1,ser_pb,ser_dd,ser_em"
+    ]
+    md_lines = [
+        f"# Paper 2 Reproduction Summary (`{cfg.channel_backend}`, {total_links} UT links/SNR, {device})\n",
+        "| SNR (dB) | Kalman B=1 | PB-MMSE | DD-MMSE | **EM (10 it)** | GA-Kalman | BB B=2 | ESPRIT (Hz) | PB (Hz) | CB (Hz) | DD (Hz) | **EM (Hz)** | EM SER |",
+        "|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+    ]
+    for i, s_db in enumerate(snr_list):
+        csv_lines.append(
+            f"{s_db:.1f},{nmse_kf1[i]:.6f},{nmse_pb[i]:.6f},{nmse_dd[i]:.6f},{nmse_em[i]:.6f},"
+            f"{nmse_ga1[i]:.6f},{nmse_bb[2][i]:.6f},{nmse_bb[3][i]:.6f},"
+            f"{mae_esp[i]:.2f},{mae_pb[i]:.2f},{mae_cb[i]:.2f},{mae_dd[i]:.2f},{mae_em[i]:.2f},"
+            f"{ser_perf[i]:.6f},{ser_kf1[i]:.6f},{ser_pb[i]:.6f},{ser_dd[i]:.6f},{ser_em[i]:.6f}"
+        )
+        md_lines.append(
+            f"| {s_db:4.1f} | {nmse_kf1[i]:.4f} | {nmse_pb[i]:.4f} | {nmse_dd[i]:.4f} | "
+            f"**{nmse_em[i]:.4f}** | {nmse_ga1[i]:.4f} | {nmse_bb[2][i]:.4f} | "
+            f"{mae_esp[i]:.1f} | {mae_pb[i]:.1f} | {mae_cb[i]:.1f} | {mae_dd[i]:.1f} | "
+            f"**{mae_em[i]:.1f}** | {ser_em[i]:.2e} |"
+        )
+    (out_dir / "paper2_results_summary.csv").write_text("\n".join(csv_lines) + "\n", encoding="utf-8")
+    (out_dir / "paper2_results_summary.md").write_text("\n".join(md_lines) + "\n", encoding="utf-8")
+
+    out_dict: Dict[str, np.ndarray] = {
+        "snr_db": snr_arr,
+        "em_iters": iters,
+        "nmse_kalman_b1": nmse_kf1,
+        "nmse_pb_mmse": nmse_pb,
+        "nmse_dd_mmse": nmse_dd,
+        "nmse_em": nmse_em,
+        "nmse_ga_kalman": nmse_ga1,
+        "mae_esprit_hz": mae_esp,
+        "mae_pb_hz": mae_pb,
+        "mae_cb_hz": mae_cb,
+        "mae_dd_hz": mae_dd,
+        "mae_em_hz": mae_em,
+        "ser_perfect": ser_perf,
+        "ser_kalman_b1": ser_kf1,
+        "ser_pb_mmse": ser_pb,
+        "ser_dd_mmse": ser_dd,
+        "ser_em": ser_em,
+        "runtime_ms_dd": np.array(t_dd_ms),
+        "runtime_ms_em1": np.array(t_em1_ms),
+        "runtime_ms_kf1": np.array(t_kf1_ms),
+        "runtime_ms_bb3": np.array(t_bb3_ms),
+    }
+    for s_db, arr in em_conv.items():
+        out_dict[f"em_conv_{int(s_db)}dB"] = arr
+    for B, arr in nmse_bb.items():
+        out_dict[f"nmse_bb_B{B}"] = arr
+    for B, arr in nmse_kf_da.items():
+        out_dict[f"nmse_kf_da_B{B}"] = arr
+    return out_dict
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        description="Reproduce Paper 2 (Darya & Abdallah, IEEE WCL 2026) on OpenNTN + Sionna 2"
+    )
+    parser.add_argument("--device", type=str, default="auto", help="'auto', 'cpu', or 'cuda:0'.")
+    parser.add_argument("--mode", type=str, choices=["quick", "full"], default="quick",
+                        help="'quick' (100 frames = 1000 UT links/SNR) or 'full' (1000 frames = 10000 UT links/SNR).")
+    parser.add_argument("--backend", type=str, choices=["openntn_cdl", "paper2_analytic"],
+                        default="openntn_cdl", help="Channel backend: OpenNTN NTN-CDL-C (default) or Paper 2 analytic.")
+    parser.add_argument("--seed", type=int, default=42, help="Random seed.")
+    args = parser.parse_args()
+
+    device = _resolve_device(args.device)
+    cfg = Paper2Config(channel_backend=args.backend)
+    num_frames, batch_size = (100, 25) if args.mode == "quick" else (1000, 50)
+
+    RESULTS_DIR.mkdir(parents=True, exist_ok=True)
+    env = {
+        "python": platform.python_version(),
+        "torch": torch.__version__,
+        "openntn": openntn.__version__,
+        "device": device,
+        "cuda_available": torch.cuda.is_available(),
+        "mode": args.mode,
+        "backend": args.backend,
+    }
+    (RESULTS_DIR / "environment.json").write_text(json.dumps(env, indent=2) + "\n", encoding="utf-8")
+
+    t0 = time.perf_counter()
+    res = run_reproduction(cfg, device, num_frames, batch_size, args.seed, RESULTS_DIR)
+    np.savez(RESULTS_DIR / f"paper2_results_{args.mode}_{args.backend}.npz", **res)
+    print(f"\nCompleted in {time.perf_counter() - t0:.1f}s. Outputs saved to: {RESULTS_DIR}")
+
+
+if __name__ == "__main__":
+    main()

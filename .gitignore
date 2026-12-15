@@ -1,0 +1,20 @@
+# Byte-compiled / caches
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+build/
+dist/
+
+# Virtual environments
+.venv/
+venv/
+.env
+
+# Locally generated simulation figures, tables, and npz caches
+results/
+data/
+weights/
+*.npz
+*.safetensors

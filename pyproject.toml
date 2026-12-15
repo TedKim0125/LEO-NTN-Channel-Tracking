@@ -1,0 +1,32 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "leo-ntn-channel-tracking"
+version = "1.0.0"
+description = "LEO Satellite Massive MIMO Channel Tracking & Doppler Estimation on 3GPP TR 38.811 OpenNTN + Sionna 2"
+readme = "README.md"
+requires-python = ">=3.11"
+license = "MIT AND Apache-2.0"
+license-files = ["LICENSE", "LICENSE-APACHE"]
+dependencies = [
+    "sionna-no-rt>=2.2.0,<3.0",
+    "torch>=2.9.1",
+    "numpy>=2.0",
+    "scipy>=1.13",
+    "matplotlib>=3.9",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.3"]
+
+[tool.setuptools.packages.find]
+include = ["openntn*", "leo_channel_tracking*"]
+exclude = ["tests*", "results*"]
+
+[tool.setuptools.package-data]
+openntn = ["models/*.json"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
