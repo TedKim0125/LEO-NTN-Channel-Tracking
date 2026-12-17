@@ -20,7 +20,7 @@ import argparse
 import sys
 
 from .kalman import exp_kalman
-from .doppler_aided import exp_paper2
+from .doppler_aided import exp_paper2, exp_doppler_comp
 
 
 def _run_with_argv(fn, argv: list[str]) -> None:
@@ -34,14 +34,14 @@ def _run_with_argv(fn, argv: list[str]) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Unified LEO Channel Tracking Project (Stage 1: BB/SB-Kalman -> Stage 2: Paper 2)"
+        description="Unified LEO Channel Tracking & Doppler Estimation Suite (OpenNTN + Sionna 2)"
     )
     parser.add_argument(
         "--stage",
         type=str,
-        choices=["kalman", "bb_kalman", "paper2", "all"],
+        choices=["kalman", "bb_kalman", "doppler_comp", "paper2", "all"],
         default="paper2",
-        help="Which project stage to run (default: 'paper2').",
+        help="Experiment stage: 'kalman', 'bb_kalman', 'doppler_comp', 'paper2' (data-aided), or 'all'.",
     )
     parser.add_argument(
         "--mode",
@@ -60,14 +60,14 @@ def main() -> None:
         "--exps",
         type=str,
         default=None,
-        help="Optional comma list of Stage-1 experiments (e.g. '4,5') when --stage is kalman/all.",
+        help="Optional comma list of Kalman experiments (e.g. '4,5') when --stage is kalman/all.",
     )
     parser.add_argument(
         "--backend",
         type=str,
         choices=["openntn_cdl", "paper2_analytic"],
         default="openntn_cdl",
-        help="Channel backend for Stage 2 Paper 2 (default: 'openntn_cdl').",
+        help="Channel backend for beamspace Doppler experiments (default: 'openntn_cdl').",
     )
     parser.add_argument("--seed", type=int, default=42, help="Random seed.")
     args = parser.parse_args()
@@ -80,6 +80,17 @@ def main() -> None:
                 "--mode", args.mode,
                 "--device", args.device,
                 "--exps", exps_arg,
+                "--seed", str(args.seed),
+            ],
+        )
+
+    if args.stage in ("doppler_comp", "all"):
+        _run_with_argv(
+            exp_doppler_comp.main,
+            [
+                "--mode", args.mode,
+                "--device", args.device,
+                "--backend", args.backend,
                 "--seed", str(args.seed),
             ],
         )

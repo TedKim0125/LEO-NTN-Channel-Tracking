@@ -47,7 +47,7 @@ METHODS = ["perfect_csi", "ga_kalman", "sb_kalman"]
 LABEL = {
     "perfect_csi": "Perfect CSI",
     "ga_kalman": "GA-Kalman (true symbols)",
-    "sb_kalman": "SB-Kalman (Paper 2 LS comp.)",
+    "sb_kalman": "SB-Kalman (Phase-Time LS comp.)",
 }
 MARKER = {"perfect_csi": "o", "ga_kalman": "^", "sb_kalman": "s"}
 LSTYLE = {"perfect_csi": ":", "ga_kalman": "--", "sb_kalman": "-"}
@@ -227,19 +227,18 @@ def run_experiment_1_small_mimo(
             for m in ("ga_kalman", "sb_kalman")
         }
 
-    # Fig. 1: one figure, one panel per SNR
-    # True channel is drawn lighter/thinner so the bold tracked channels stand out clearly
+    # Fig. 1: one figure, one panel per SNR (vivid colors, no black/grey lines)
     fig, axes = plt.subplots(1, len(traj_snrs), figsize=(15.0, 5.4), sharex=True, sharey=True)
     for ax, snr_t in zip(axes, traj_snrs):
         z_ga = (traj[snr_t]["ga_kalman"].h_hat_seq[0, :, r_dom, t_dom] * derot_true).cpu().numpy()
         z_sb = (traj[snr_t]["sb_kalman"].h_hat_seq[0, :, r_dom, t_dom] * derot_true).cpu().numpy()
-        ax.plot(z_true.real, z_true.imag, color="#8c969e", linestyle="-", lw=1.3, alpha=0.80,
+        ax.plot(z_true.real, z_true.imag, color="#00a8b5", linestyle="-", lw=1.5, alpha=0.80,
                 zorder=2, label="True OpenNTN channel")
-        ax.plot(z_ga.real, z_ga.imag, color="#0b6623", linestyle="--", lw=2.0, alpha=0.92,
+        ax.plot(z_ga.real, z_ga.imag, color="#2ca02c", linestyle="--", lw=2.0, alpha=0.92,
                 zorder=3, label=LABEL["ga_kalman"])
-        ax.plot(z_sb.real, z_sb.imag, color="#c00000", linestyle="-", lw=2.3, alpha=0.98,
+        ax.plot(z_sb.real, z_sb.imag, color="#d62728", linestyle="-", lw=2.3, alpha=0.98,
                 zorder=4, label=LABEL["sb_kalman"])
-        ax.plot(z_true.real[0], z_true.imag[0], "o", color="#555555", ms=5, zorder=5)
+        ax.plot(z_true.real[0], z_true.imag[0], "o", color="#9467bd", ms=5.5, zorder=5)
         res_sb, res_ga = traj[snr_t]["sb_kalman"], traj[snr_t]["ga_kalman"]
         ax.set_title(
             f"SNR = {snr_t:.0f} dB\nNMSE: SB={res_sb.avg_mse:.3f}, GA={res_ga.avg_mse:.3f} | "
@@ -252,7 +251,7 @@ def run_experiment_1_small_mimo(
     axes[0].set_ylabel("Im{h} (Doppler de-rotated)")
     axes[0].legend(fontsize=8.5, loc="best")
     fig.suptitle(
-        f"Exp. 1: Tracking of dominant co-pol h[{r_dom},{t_dom}] with Paper 2 Eqs. (6)-(12) Doppler Comp. "
+        f"Exp. 1: Tracking of dominant co-pol h[{r_dom},{t_dom}] with Phase-Time LS Doppler Comp. "
         "(2x2 dual-pol, NTN-CDL-C, 500 km)",
         fontsize=11.3,
         y=0.98,
@@ -287,7 +286,7 @@ def run_experiment_1_small_mimo(
             f"  SNR={snr_db:4.1f} dB | BER: Perf={ber['perfect_csi'][s_idx]:.2e}, "
             f"GA={ber['ga_kalman'][s_idx]:.2e}, SB={ber['sb_kalman'][s_idx]:.2e} | "
             f"NMSE: GA={mse['ga_kalman'][s_idx]:.4f}, SB={mse['sb_kalman'][s_idx]:.4f} | "
-            f"P2 Doppler MAE={dop_mae[s_idx]:6.1f} Hz"
+            f"LS Doppler MAE={dop_mae[s_idx]:6.1f} Hz"
         )
 
     # Fig. 2 (combined): Per-symbol NMSE | BER vs. SNR | Frame-average NMSE vs. SNR
@@ -313,9 +312,9 @@ def run_experiment_1_small_mimo(
     # Panel 2: Uncoded QPSK BER vs. SNR
     ax1 = axes[1]
     styles_m = {
-        "perfect_csi": ("k", "-.", "o", 2.2),
-        "ga_kalman": ("#0b6623", "--", "^", 2.0),
-        "sb_kalman": ("#c00000", "-", "s", 2.2),
+        "perfect_csi": ("#1f77b4", "-.", "o", 2.2),
+        "ga_kalman": ("#2ca02c", "--", "^", 2.0),
+        "sb_kalman": ("#d62728", "-", "s", 2.2),
     }
     for m in METHODS:
         c, ls, mk, lw = styles_m[m]
@@ -440,10 +439,10 @@ def run_experiment_2a_leo_mmimo(
         for m in ("ga_kalman", "sb_kalman"):
             axes[1].semilogy(snr_arr, all_mse[h_km][m], ls_exp2[m], marker=MARKER[m],
                              color=c, lw=2.0, ms=5.5, label=f"{LABEL[m]}, h={h_km} km")
-    axes[0].set_title(f"Exp. 2(a): BER vs. SNR ({upa_side}x{upa_side} UPA, Paper 2 LS Comp.)")
+    axes[0].set_title(f"Exp. 2(a): BER vs. SNR ({upa_side}x{upa_side} UPA, Phase-Time LS Comp.)")
     axes[0].set_ylabel("Uncoded QPSK BER")
     axes[0].set_ylim(1e-5, 1.0)
-    axes[1].set_title("Exp. 2(a): Channel NMSE vs. SNR (Paper 2 LS Comp.)")
+    axes[1].set_title("Exp. 2(a): Channel NMSE vs. SNR (Phase-Time LS Comp.)")
     axes[1].set_ylabel("Frame-average NMSE")
     axes[1].text(
         0.04, 0.06, "Note: Perfect CSI has NMSE $\\equiv 0$\n(ideal lower bound; not plottable on log scale)",
@@ -534,13 +533,13 @@ def run_experiment_2b_complexity(device: str, seed: int) -> Dict[str, np.ndarray
 
     nt_arr, t_arr, tp_arr, cov_arr = map(np.asarray, (nt_list, time_list, time_perf_list, cov_list))
     fig, axes = plt.subplots(1, 2, figsize=(12.6, 4.9))
-    axes[0].loglog(nt_arr, t_arr, "r-o", lw=2.3, ms=7, label=f"SB-Kalman ({device})")
-    axes[0].loglog(nt_arr, tp_arr, "k-.^", lw=2.0, ms=6.5, label=f"Perfect CSI (no tracking, {device})")
+    axes[0].loglog(nt_arr, t_arr, color="#d62728", ls="-", marker="o", lw=2.3, ms=7, label=f"SB-Kalman ({device})")
+    axes[0].loglog(nt_arr, tp_arr, color="#1f77b4", ls="-.", marker="^", lw=2.0, ms=6.5, label=f"Perfect CSI (no tracking, {device})")
     ref = t_arr[-1] * (nt_arr / nt_arr[-1]) ** 2
-    axes[0].loglog(nt_arr, ref, color="#666666", linestyle=":", lw=1.6, label="$\\mathcal{O}(N_t^2)$ reference")
+    axes[0].loglog(nt_arr, ref, color="#9467bd", linestyle=":", lw=1.8, label="$\\mathcal{O}(N_t^2)$ reference")
     axes[0].set_title("Exp. 2(b): Per-frame runtime vs. $N_t$ ($F=200$)")
     axes[0].set_ylabel("Wall-clock time per frame (ms)")
-    axes[1].loglog(nt_arr, cov_arr, "b-s", lw=2.3, ms=7, label="SB-Kalman $\\mathbf{P}_k$ (complex64)")
+    axes[1].loglog(nt_arr, cov_arr, color="#2ca02c", ls="-", marker="s", lw=2.3, ms=7, label="SB-Kalman $\\mathbf{P}_k$ (complex64)")
     axes[1].set_title("Exp. 2(b): Covariance $\\mathbf{P}_k$ memory per user ($\\mathcal{O}(N_t^2)$)")
     axes[1].set_ylabel("Memory (KB)")
     axes[1].text(
@@ -644,7 +643,7 @@ def run_experiment_3_random_mmimo(
         store[sc] = d
         print(f"  [{sc_name}] links={d['speed_kmh'].size}, LoS fraction={d['los'].mean():.2f}, "
               f"|nu_sat| in [{np.abs(d['sat_doppler_hz']).min()/1e3:.1f}, "
-              f"{np.abs(d['sat_doppler_hz']).max()/1e3:.1f}] kHz (Paper 2 LS, ZERO oracle), "
+              f"{np.abs(d['sat_doppler_hz']).max()/1e3:.1f}] kHz (Phase-Time LS, ZERO oracle), "
               f"time={time.perf_counter()-t_start:.1f}s")
         for s_idx, snr_db in enumerate(snr_db_list):
             print(f"    SNR={snr_db:4.1f} dB | mean BER: "
@@ -652,13 +651,13 @@ def run_experiment_3_random_mmimo(
                   + " | mean NMSE: "
                   + ", ".join(f"{m.split('_')[0]}={d[f'nmse_{m}'][s_idx].mean():.4f}"
                               for m in ("ga_kalman", "sb_kalman"))
-                  + f" | P2 MAE={dop_mae_snr[s_idx]:6.1f} Hz")
+                  + f" | LS MAE={dop_mae_snr[s_idx]:6.1f} Hz")
 
-    # ---- Fig. 1: BER vs SNR split into 3 clean panels (one per scenario) ----
+    # ---- Fig. 1: BER vs SNR split into 3 clean panels (one per scenario, vivid colors) ----
     m_style = {
-        "perfect_csi": ("#000000", "-.", "o", 2.4),
-        "ga_kalman": ("#0b6623", "--", "^", 2.2),
-        "sb_kalman": ("#c00000", "-", "s", 2.4),
+        "perfect_csi": ("#1f77b4", "-.", "o", 2.4),
+        "ga_kalman": ("#2ca02c", "--", "^", 2.2),
+        "sb_kalman": ("#d62728", "-", "s", 2.4),
     }
     fig, axes = plt.subplots(1, 3, figsize=(15.6, 4.9), sharey=True)
     for ax, (sc, sc_name) in zip(axes, scenarios):
@@ -866,7 +865,7 @@ def run_experiment_4_bb_kalman_small_mimo(
         20: ("#ff7f0e", ":", "v", 2.0, "BB-Kalman ($B=20$, 10 upd)"),
     }
     fig, axes = plt.subplots(1, 2, figsize=(13.4, 5.2))
-    axes[0].semilogy(snr_arr, np.clip(ber_perf, 1e-6, 1.0), "k-.", marker="o", lw=2.3, ms=5.5,
+    axes[0].semilogy(snr_arr, np.clip(ber_perf, 1e-6, 1.0), color="#3b4cc0", ls="-.", marker="o", lw=2.3, ms=5.5,
                      label="Perfect CSI")
     for B in b_snr_list:
         c, ls, mk, lw, lbl = b_styles[B]
@@ -874,10 +873,10 @@ def run_experiment_4_bb_kalman_small_mimo(
                          color=c, lw=lw, ms=5.5, label=lbl)
         axes[1].semilogy(snr_arr, mse_b[B], linestyle=ls, marker=mk,
                          color=c, lw=lw, ms=5.5, label=lbl)
-    axes[0].set_title("Exp. 4: 2x2 MIMO BER vs. SNR (Paper 2 LS Comp. SB vs. BB)")
+    axes[0].set_title("Exp. 4: 2x2 MIMO BER vs. SNR (Phase-Time LS Comp. SB vs. BB-Kalman)")
     axes[0].set_ylabel("Uncoded QPSK BER")
     axes[0].set_ylim(1e-5, 1.0)
-    axes[1].set_title("Exp. 4: 2x2 MIMO NMSE vs. SNR (Paper 2 LS Comp. SB vs. BB)")
+    axes[1].set_title("Exp. 4: 2x2 MIMO NMSE vs. SNR (Phase-Time LS Comp. SB vs. BB-Kalman)")
     axes[1].set_ylabel("Frame-average NMSE")
     axes[1].text(
         0.04, 0.06, "Note: Perfect CSI has NMSE $\\equiv 0$\n(ideal lower bound; not plottable on log scale)",
@@ -892,7 +891,7 @@ def run_experiment_4_bb_kalman_small_mimo(
     fig.savefig(out_dir / "exp4_fig1_bb_vs_sb_ber_nmse.png", dpi=170)
     plt.close(fig)
 
-    # --- Part B: Block-length sweep (Paper 1 Fig. 4 & runtime speedup) ---
+    # --- Part B: Block-length sweep (BER / NMSE / runtime speedup) ---
     b_sweep = [1, 2, 4, 5, 8, 10, 20, 40, 50, 100]
     sweep_snrs = [8.0, 12.0, 15.0]
     sweep_ber = {s: np.zeros(len(b_sweep)) for s in sweep_snrs}
@@ -908,7 +907,7 @@ def run_experiment_4_bb_kalman_small_mimo(
         )
         for s_db in sweep_snrs
     }
-    print("\n  [Block-Length Tradeoff Sweep (F=200, Paper 2 Eqs. 6-12 Doppler Comp.)]")
+    print("\n  [Block-Length Tradeoff Sweep (F=200, Phase-Time LS Doppler Comp.)]")
     for b_idx, B in enumerate(b_sweep):
         for s_db in sweep_snrs:
             A_s, q_s, init_s, _ = sw_prep[s_db]
@@ -1106,30 +1105,30 @@ def run_experiment_5_mmimo_random_bb_mse_vs_snr(
         time_ms[B] /= float(total_links)
 
     print(f"  [SubUrban Random Topologies] total links={total_links}, LoS={los_all.mean():.2f} "
-          f"(Paper 2 Eqs. 6-12 Doppler Comp., S={S_p} ZC pilots, ZERO oracle)")
+          f"(Phase-Time LS Doppler Comp., S={S_p} ZC pilots, ZERO oracle)")
     for s_idx, snr_db in enumerate(snr_db_list):
         print(
             f"    SNR={snr_db:4.1f} dB | mean NMSE: "
             + ", ".join(f"B={B}:{nmse_mat[B][s_idx].mean():.4f}" for B in b_list)
-            + f" | P2 MAE={dop_mae[s_idx]:5.1f} Hz"
+            + f" | LS MAE={dop_mae[s_idx]:5.1f} Hz"
         )
 
-    # ---- Fig. 1 (Paper 1 Fig. 5): Mean NMSE vs. SNR & BER vs. SNR ----
+    # ---- Fig. 1: Mean NMSE vs. SNR & BER vs. SNR (vivid colors, no black/grey lines) ----
     styles_5 = {
-        1: ("#000000", "-", "s", 2.4, "SB-Kalman ($B=1$, 200 upd)"),
-        5: ("#1f77b4", "--", "o", 2.0, "BB-Kalman ($B=5$, 40 upd)"),
-        10: ("#0b6623", "-", "^", 2.4, "BB-Kalman ($B=10$, 20 upd)"),
-        20: ("#c00000", "-.", "d", 2.2, "BB-Kalman ($B=20$, 10 upd)"),
-        40: ("#9467bd", "--", "v", 1.9, "BB-Kalman ($B=40$, 5 upd)"),
-        50: ("#ff7f0e", ":", "p", 2.0, "BB-Kalman ($B=50$, 4 upd)"),
-        100: ("#8c564b", ":", "x", 2.0, "BB-Kalman ($B=100$, 2 upd)"),
+        1: ("#e31a8c", "-", "s", 2.4, "SB-Kalman ($B=1$, 200 upd)"),
+        5: ("#1f77b4", "--", "o", 2.1, "BB-Kalman ($B=5$, 40 upd)"),
+        10: ("#2ca02c", "-", "^", 2.3, "BB-Kalman ($B=10$, 20 upd)"),
+        20: ("#d62728", "-.", "d", 2.2, "BB-Kalman ($B=20$, 10 upd)"),
+        40: ("#9467bd", "--", "v", 2.0, "BB-Kalman ($B=40$, 5 upd)"),
+        50: ("#ff7f0e", ":", "p", 2.1, "BB-Kalman ($B=50$, 4 upd)"),
+        100: ("#a65628", ":", "x", 2.1, "BB-Kalman ($B=100$, 2 upd)"),
     }
     fig, axes = plt.subplots(1, 2, figsize=(13.6, 5.3))
     for B in b_list:
         c, ls, mk, lw, lbl = styles_5[B]
         axes[0].semilogy(snr_arr, nmse_mat[B].mean(axis=1), linestyle=ls, marker=mk,
                          color=c, lw=lw, ms=5.5, label=lbl)
-    axes[0].set_title(f"(a) Channel NMSE vs. SNR — Paper 2 LS Comp. ({upa_side}x{upa_side} UPA)")
+    axes[0].set_title(f"(a) Channel NMSE vs. SNR — Phase-Time LS Comp. ({upa_side}x{upa_side} UPA)")
     axes[0].set_ylabel("Mean Frame-Average NMSE")
     axes[0].text(
         0.04, 0.06, "Note: Perfect CSI has NMSE $\\equiv 0$\n(not plottable on log scale)",
@@ -1137,8 +1136,8 @@ def run_experiment_5_mmimo_random_bb_mse_vs_snr(
         bbox=dict(boxstyle="round,pad=0.35", facecolor="#f4f4f4", edgecolor="#bbbbbb"),
     )
 
-    axes[1].semilogy(snr_arr, np.clip(ber_perf, 1e-6, 1.0), color="#555555", linestyle="-.",
-                     marker="o", lw=2.1, ms=5.5, label="Perfect CSI")
+    axes[1].semilogy(snr_arr, np.clip(ber_perf, 1e-6, 1.0), color="#00a8b5", linestyle="-.",
+                     marker="o", lw=2.2, ms=5.5, label="Perfect CSI")
     for B in b_list:
         c, ls, mk, lw, lbl = styles_5[B]
         axes[1].semilogy(snr_arr, np.clip(ber_mat[B].mean(axis=1), 1e-6, 1.0), linestyle=ls,
@@ -1153,7 +1152,7 @@ def run_experiment_5_mmimo_random_bb_mse_vs_snr(
         ax.legend(fontsize=7.8, loc="upper right" if ax is axes[0] else "lower left")
 
     fig.suptitle(
-        f"Exp. 5: Random-Topology mMIMO BB vs. SB-Kalman with Paper 2 Eqs. (6)-(12) Doppler Comp. ({upa_side}x{upa_side} UPA)",
+        f"Exp. 5: Random-Topology mMIMO BB vs. SB-Kalman with Phase-Time LS Doppler Comp. ({upa_side}x{upa_side} UPA)",
         fontsize=11.4, y=0.98,
     )
     plt.tight_layout(rect=[0.0, 0.0, 1.0, 0.94])

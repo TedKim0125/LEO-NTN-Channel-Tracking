@@ -17,14 +17,14 @@ LEO Satellite Massive MIMO **Channel Tracking & Uncompensated Doppler Estimation
 LEO-NTN-Channel-Tracking/
 ├── openntn/                  # Embedded 3GPP TR 38.811 OpenNTN 2.1.0 channel library
 ├── leo_channel_tracking/
-│   ├── run_project.py        # Unified CLI entry point (--stage kalman|bb_kalman|paper2|all)
-│   ├── doppler_compensation.py  # Shared Paper 2 Eqs. (6)-(12) PB-MMSE + Phase-Time LS + compensation
-│   ├── kalman/               # Stage 1: Paper 1 SB/BB-Kalman with Paper 2 Doppler comp. (Exp. 1-5)
-│   └── doppler_aided/        # Stage 2: Paper 2 Uncompensated Doppler & Compensated Kalman (Fig. 1-2)
-├── tests/                    # Unified unit & integration tests (11 tests)
+│   ├── run_project.py            # Unified CLI (--stage kalman|bb_kalman|doppler_comp|paper2|all)
+│   ├── doppler_compensation.py   # Shared PB-MMSE + Phase-Time LS Doppler estimation & compensation
+│   ├── kalman/                   # Downlink SB/BB-Kalman tracking with Phase-Time LS comp. (Exp. 1-5)
+│   └── doppler_aided/            # Beamspace Doppler regression/comp. + DD-MMSE / Soft-EM / Kalman
+├── tests/                        # Unified unit & integration tests (11 tests)
 ├── pyproject.toml
-├── LICENSE / LICENSE-APACHE  # OpenNTN & Sionna upstream licenses
-└── CITATION.cff              # OpenNTN upstream citation
+├── LICENSE / LICENSE-APACHE      # OpenNTN & Sionna upstream licenses
+└── CITATION.cff                  # OpenNTN upstream citation
 ```
 
 ## Quick Start (Local PC / NVIDIA RTX GPU)
@@ -42,8 +42,8 @@ pip install --no-deps -e .
 # 3. Verify installation (11/11 tests)
 pytest -v
 
-# 4. Run experiments (outputs saved to results/{kalman,paper2}/)
-python -m leo_channel_tracking.run_project --stage paper2 --mode quick --device auto
+# 4. Run experiments (outputs saved to results/{kalman,doppler_comp,paper2}/)
+python -m leo_channel_tracking.run_project --stage doppler_comp --mode quick --device auto
 python -m leo_channel_tracking.run_project --stage paper2 --mode full --device auto
 python -m leo_channel_tracking.run_project --stage bb_kalman --mode full --device auto
 python -m leo_channel_tracking.run_project --stage all --mode full --device auto
