@@ -27,6 +27,10 @@ from typing import Callable, Optional, Tuple
 
 import torch
 
+from ..doppler_compensation import (
+    Paper2PilotDopplerEstimate,
+    run_pilot_preamble_paper2,
+)
 from .config import KalmanConfig
 
 
@@ -194,7 +198,7 @@ class SBKalmanTracker:
         eye = torch.eye(num_tx_ant, dtype=cdtype, device=device)
         if self.cfg.a_mode == "identity":
             return eye
-        if self.cfg.a_mode == "doppler_aware":
+        if self.cfg.a_mode in ("doppler_aware", "paper2_ls"):
             # Jakes temporal autocorrelation J_0(2 pi f_d_ut T_s) approx 1 - (pi f_d T_s)^2
             x = 2.0 * math.pi * ut_max_doppler_hz * symbol_duration_s
             alpha_ut = float(torch.special.bessel_j0(torch.tensor(x, dtype=torch.float64)).item())
@@ -213,9 +217,9 @@ class SBKalmanTracker:
     ) -> torch.Tensor:
         """Build per-link state transition matrices A_b in C^{batch x N_t x N_t}.
 
-        Needed for OpenNTN system-level models (DenseUrban / Urban / SubUrban), where
-        every batch example draws its own orbital direction, i.e. its own satellite
-        Doppler nu_b in [-nu_max, +nu_max], and every UT its own random speed.
+        Needed for OpenNTN system-level models (DenseUrban / Urban / SubUrban) and for
+        per-link Paper 2 Eqs. (6)-(12) pilot Doppler estimation, where every link b has
+        its own estimated Doppler nu_hat_b:
             A_b = J_0(2 pi f_{d,b}^{UT} T_s) * exp(j 2 pi nu_hat_b T_s) * I_{N_t}
         """
         device = estimated_sat_doppler_hz.device
@@ -229,6 +233,59 @@ class SBKalmanTracker:
         phase = 2.0 * math.pi * nu * symbol_duration_s
         coeff = (alpha_ut * torch.exp(1j * phase)).to(cdtype)  # [batch]
         return eye * coeff.view(batch, 1, 1)
+
+    def estimate_paper2_doppler_and_transition(
+        self,
+        H_pilot: torch.Tensor,
+        snr_db: float,
+        symbol_duration_s: float,
+        beamformer: Optional[torch.Tensor] = None,
+        ut_max_doppler_hz: float | torch.Tensor = 0.0,
+        block_size: int = 1,
+        coherent_beam: bool = False,
+        inflation: float = 2.5,
+    ) -> Tuple[torch.Tensor, torch.Tensor, Paper2PilotDopplerEstimate]:
+        """Estimate satellite Doppler via Paper 2 Eqs. (6)-(12) & build Kalman (A_sym, Q_blk).
+
+        Replaces oracle/ephemeris Doppler knowledge completely: transmits S Zadoff-Chu
+        pilot symbols through `H_pilot` with AWGN at `snr_db`, estimates per-link
+        Doppler `nu_hat_hz` via PB-MMSE (Eq. 6) + Phase-Time Linear LS (Eq. 10) +
+        de-rotation/prediction (Eqs. 11-12), and returns:
+          - `A_sym`  : [batch, N_t, N_t] transition matrix carrying the estimated Doppler
+                       compensation phase `exp(j 2*pi*nu_hat*T_s) * alpha_ut * I`.
+          - `q_blk`  : [batch] analytical non-oracle block process noise variance from
+                       Eq. (10)'s CRLB + UT mobility (no oracle `H_true` required!).
+          - `est`    : full `Paper2PilotDopplerEstimate` (nu_hat_hz, alpha_hat, h_pred_eff).
+        """
+        batch_size, _, _, num_tx = H_pilot.shape
+        device = H_pilot.device
+        cdtype = H_pilot.dtype
+
+        est = run_pilot_preamble_paper2(
+            H_pilot=H_pilot,
+            snr_db=snr_db,
+            symbol_duration_s=symbol_duration_s,
+            beamformer=beamformer,
+            ut_max_doppler_hz=ut_max_doppler_hz,
+        )
+
+        if isinstance(ut_max_doppler_hz, torch.Tensor):
+            fd_ut = ut_max_doppler_hz.to(device=device, dtype=torch.float64).reshape(batch_size)
+        else:
+            fd_ut = torch.full((batch_size,), float(ut_max_doppler_hz), device=device, dtype=torch.float64)
+
+        A_sym = self.build_batched_transition_matrix(
+            num_tx_ant=num_tx,
+            symbol_duration_s=symbol_duration_s,
+            estimated_sat_doppler_hz=est.nu_hat_hz,
+            ut_max_doppler_hz=fd_ut,
+            cdtype=cdtype,
+        )
+
+        # Analytical non-oracle block process noise Q_blk from Eq. (10) CRLB + UT mobility
+        scale_ant = 1.0 if coherent_beam else (1.0 / float(num_tx))
+        q_blk = (inflation * scale_ant * est.q_sym_per_link * float(block_size ** 2)).clamp_min(1e-7)
+        return A_sym, q_blk, est
 
     @staticmethod
     def _make_q_matrix(q_var, num_tx: int, cdtype: torch.dtype, device: str) -> torch.Tensor:
@@ -289,6 +346,7 @@ class SBKalmanTracker:
         q_var=None,
         mode: str = "sb_kalman",
         num_pilots: Optional[int] = None,
+        init_state: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
     ) -> TrackingResult:
         """Run symbol-by-symbol transmission & tracking for MIMO (N_r >= N_t).
 
@@ -317,7 +375,9 @@ class SBKalmanTracker:
         Y_rx = Y_clean + noise
 
         # Frame-start initial CSI
-        if mode == "perfect_csi":
+        if init_state is not None and mode != "perfect_csi":
+            H_hat_0, P_0 = init_state[0].clone(), init_state[1].clone()
+        elif mode == "perfect_csi":
             H_hat_0 = H_true[:, 0].clone()
             P_0 = torch.zeros(batch_size, num_tx, num_tx, dtype=cdtype, device=device)
         elif self.cfg.init_csi_mode == "perfect_t0":
@@ -563,6 +623,7 @@ class SBKalmanTracker:
         q_var: Optional[float] = None,
         mode: str = "sb_kalman",
         num_pilots: Optional[int] = None,
+        init_state: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
     ) -> TrackingResult:
         """Run symbol-by-symbol downlink tracking for LEO mMIMO UPA -> single-antenna UT.
 
@@ -582,7 +643,9 @@ class SBKalmanTracker:
         std = math.sqrt(noise_var / 2.0)
 
         # Frame-start initial CSI
-        if mode == "perfect_csi":
+        if init_state is not None and mode != "perfect_csi":
+            H_hat_0, P_0 = init_state[0].clone(), init_state[1].clone()
+        elif mode == "perfect_csi":
             H_hat_0 = H_true[:, 0].clone()
             P_0 = torch.zeros(batch_size, num_tx, num_tx, dtype=cdtype, device=device)
         elif self.cfg.init_csi_mode == "perfect_t0":
@@ -693,6 +756,7 @@ class SBKalmanTracker:
         q_var=None,
         mode: str = "bb_kalman",
         num_pilots: Optional[int] = None,
+        init_state: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
     ) -> TrackingResult:
         """Run Block-Based (BB) Kalman downlink tracking for LEO mMIMO UPA -> 1-Ant UT.
 
@@ -714,7 +778,9 @@ class SBKalmanTracker:
         std = math.sqrt(noise_var / 2.0)
 
         # Frame-start initial CSI
-        if mode == "perfect_csi" or self.cfg.init_csi_mode == "perfect_t0":
+        if init_state is not None and mode != "perfect_csi":
+            H_hat_0, P_0 = init_state[0].clone(), init_state[1].clone()
+        elif mode == "perfect_csi" or self.cfg.init_csi_mode == "perfect_t0":
             H_hat_0 = H_true[:, 0].clone()
             P_0 = torch.zeros(batch_size, num_tx, num_tx, dtype=cdtype, device=device)
         else:

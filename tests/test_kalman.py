@@ -336,3 +336,75 @@ def test_miso_bb_kalman_b1_equals_sb_kalman():
     assert abs(res_bb1.avg_mse - res_sb.avg_mse) < 1e-6
 
 
+def test_paper2_pilot_doppler_comp_mimo_and_miso_kalman():
+    """Verify Paper 2 Eqs. (6)-(12) pilot Doppler estimation + compensation drives SB/BB-Kalman with ZERO oracle."""
+    device = configure_sionna("auto", precision="single", seed=2026)
+    S_p = 15
+    F = 120
+    frame_cfg = FrameConfig(data_rate_bps=960e3, frame_length=F)
+    kalman_cfg = KalmanConfig(block_size=1, a_mode="paper2_ls", num_doppler_pilots=S_p, init_csi_mode="pilot_ls")
+
+    # 1) 2x2 dual-pol MIMO under full 20 GHz Ka-band LEO Doppler (~408 kHz, aliased cleanly mod 480 kHz)
+    ch_mimo = ChannelConfig(
+        model_type="cdl", cdl_profile="C", carrier_frequency=20e9, satellite_height=500e3,
+        elevation_angle=30.0, k_factor_db=10.0, ut_speed_kmh=5.0,
+        bs_rows=1, bs_cols=1, bs_polarization="dual", bs_polarization_type="cross",
+        ut_rows=1, ut_cols=1, ut_polarization="dual", ut_polarization_type="cross",
+        doppler_mode="doppler_aware", doppler_residual_ratio=0.0,
+    )
+    w_mimo = OpenNTNChannelWrapper(ch_mimo, frame_cfg, device=device, precision="single")
+    tracker = SBKalmanTracker(kalman_cfg)
+
+    H_full = w_mimo.sample_channel(16, S_p + F)
+    H_pil, H_data = H_full[:, :S_p], H_full[:, S_p:]
+    bits, syms = w_mimo.generate_qpsk_symbols(16, F, 2)
+    A_est, q_sym, est = tracker.estimate_paper2_doppler_and_transition(
+        H_pil, snr_db=15.0, symbol_duration_s=frame_cfg.symbol_duration_s,
+        beamformer=None, ut_max_doppler_hz=93.0, block_size=1, coherent_beam=False,
+    )
+    # Check circular Doppler MAE modulo 1/T_s = 480 kHz is accurate (< 2.5 kHz at 15 dB)
+    f_nyq = 0.5 / frame_cfg.symbol_duration_s
+    err_hz = ((est.nu_hat_hz - w_mimo.full_sat_doppler_hz + f_nyq) % (2.0 * f_nyq)) - f_nyq
+    assert float(err_hz.abs().mean().item()) < 2500.0
+
+    res_sb = tracker.run_mimo_block_kalman(
+        H_data, bits, syms, 15.0, w_mimo.hard_detect_qpsk, w_mimo.calc_ber,
+        A_est, block_size=1, q_var=q_sym, mode="bb_kalman",
+    )
+    res_bb5 = tracker.run_mimo_block_kalman(
+        H_data, bits, syms, 15.0, w_mimo.hard_detect_qpsk, w_mimo.calc_ber,
+        A_est, block_size=5, q_var=q_sym * 25.0, mode="bb_kalman",
+    )
+    assert res_sb.avg_mse < 0.05, f"Paper-2-comp MIMO SB-Kalman NMSE too high: {res_sb.avg_mse:.4f}"
+    assert res_bb5.avg_mse < 0.06, f"Paper-2-comp MIMO BB-Kalman (B=5) NMSE too high: {res_bb5.avg_mse:.4f}"
+    assert res_sb.ber < 5e-3 and res_bb5.ber < 5e-3
+
+    # 2) 4x4 UPA MISO downlink with zero oracle Doppler
+    ch_miso = ChannelConfig(
+        model_type="cdl", cdl_profile="C", carrier_frequency=20e9, satellite_height=500e3,
+        elevation_angle=30.0, k_factor_db=10.0, ut_speed_kmh=5.0,
+        bs_rows=4, bs_cols=4, bs_polarization="single", bs_polarization_type="V",
+        ut_rows=1, ut_cols=1, ut_polarization="single", ut_polarization_type="V",
+        doppler_mode="doppler_aware", doppler_residual_ratio=0.0,
+    )
+    w_miso = OpenNTNChannelWrapper(ch_miso, frame_cfg, device=device, precision="single")
+    H_full_m = w_miso.sample_channel(12, S_p + F)
+    H_pil_m, H_data_m = H_full_m[:, :S_p], H_full_m[:, S_p:]
+    bits_m, syms_m = w_miso.generate_qpsk_symbols(12, F, 1)
+    from leo_channel_tracking.kalman.tracker import pilot_ls_init
+    H_hat_0, P_0 = pilot_ls_init(H_data_m[:, 0], 10.0 ** (-15.0 / 10.0))
+    h0 = H_hat_0[:, 0, :]
+    w_0 = (h0.conj() / h0.norm(dim=-1, keepdim=True).clamp_min(1e-12)).unsqueeze(-1)
+    A_m, q_m, _ = tracker.estimate_paper2_doppler_and_transition(
+        H_pil_m, snr_db=15.0, symbol_duration_s=frame_cfg.symbol_duration_s,
+        beamformer=w_0, ut_max_doppler_hz=93.0, block_size=5, coherent_beam=True,
+    )
+    res_miso_bb5 = tracker.run_miso_block_kalman(
+        H_data_m, bits_m, syms_m, 15.0, w_miso.hard_detect_qpsk, w_miso.calc_ber,
+        A_m, block_size=5, q_var=q_m, mode="bb_kalman", init_state=(H_hat_0, P_0),
+    )
+    assert res_miso_bb5.avg_mse < 0.08, f"Paper-2-comp MISO BB-Kalman (B=5) NMSE too high: {res_miso_bb5.avg_mse:.4f}"
+    assert res_miso_bb5.ber < 5e-3
+
+
+

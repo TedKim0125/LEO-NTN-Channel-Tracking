@@ -38,7 +38,7 @@ import torch
 
 from .channel_wrapper import OpenNTNChannelWrapper, configure_sionna
 from .config import ChannelConfig, FrameConfig, KalmanConfig
-from .tracker import SBKalmanTracker
+from .tracker import SBKalmanTracker, pilot_ls_init
 
 
 RESULTS_DIR = Path(__file__).resolve().parents[2] / "results" / "kalman"
@@ -47,7 +47,7 @@ METHODS = ["perfect_csi", "ga_kalman", "sb_kalman"]
 LABEL = {
     "perfect_csi": "Perfect CSI",
     "ga_kalman": "GA-Kalman (true symbols)",
-    "sb_kalman": "SB-Kalman (decision-directed)",
+    "sb_kalman": "SB-Kalman (Paper 2 LS comp.)",
 }
 MARKER = {"perfect_csi": "o", "ga_kalman": "^", "sb_kalman": "s"}
 LSTYLE = {"perfect_csi": ":", "ga_kalman": "--", "sb_kalman": "-"}
@@ -72,6 +72,65 @@ def _pick_dominant_path(H_sample: torch.Tensor) -> tuple[int, int]:
 
 def _ut_doppler(ch_cfg: ChannelConfig) -> float:
     return ch_cfg.ut_speed_ms * ch_cfg.carrier_frequency / 299792458.0
+
+
+def _doppler_mae_hz(nu_true_hz, nu_hat_hz: torch.Tensor, symbol_duration_s: float) -> float:
+    """Circularly wrapped Doppler MAE [Hz] modulo symbol rate 1/T_s."""
+    f_nyq = 0.5 / symbol_duration_s
+    if isinstance(nu_true_hz, torch.Tensor):
+        ref = nu_true_hz.to(device=nu_hat_hz.device, dtype=torch.float64)
+    else:
+        ref = torch.full_like(nu_hat_hz, float(nu_true_hz), dtype=torch.float64)
+    diff = ((nu_hat_hz.to(torch.float64) - ref + f_nyq) % (2.0 * f_nyq)) - f_nyq
+    return float(diff.abs().mean().item())
+
+
+def _mimo_init_and_paper2_doppler(
+    tracker: SBKalmanTracker,
+    H_pilot: torch.Tensor,
+    H_data: torch.Tensor,
+    snr_db: float,
+    symbol_duration_s: float,
+    ut_max_doppler_hz: float,
+):
+    """Causal MIMO frame-start spatial LS + Paper 2 Eqs. (6)-(12) pilot Doppler estimation."""
+    noise_var = 10.0 ** (-snr_db / 10.0)
+    H_hat_0, P_0 = pilot_ls_init(H_data[:, 0], noise_var)
+    A_sym, q_sym, est = tracker.estimate_paper2_doppler_and_transition(
+        H_pilot=H_pilot,
+        snr_db=snr_db,
+        symbol_duration_s=symbol_duration_s,
+        beamformer=None,
+        ut_max_doppler_hz=ut_max_doppler_hz,
+        block_size=1,
+        coherent_beam=False,
+    )
+    return A_sym, q_sym, (H_hat_0, P_0), est
+
+
+def _miso_init_and_paper2_doppler(
+    tracker: SBKalmanTracker,
+    H_pilot: torch.Tensor,
+    H_data: torch.Tensor,
+    snr_db: float,
+    symbol_duration_s: float,
+    ut_max_doppler_hz,
+):
+    """Causal MISO frame-start spatial LS + MRT beamformer + Paper 2 Eqs. (6)-(12) Doppler est."""
+    noise_var = 10.0 ** (-snr_db / 10.0)
+    H_hat_0, P_0 = pilot_ls_init(H_data[:, 0], noise_var)
+    h0 = H_hat_0[:, 0, :]
+    w_0 = (h0.conj() / h0.norm(dim=-1, keepdim=True).clamp_min(1e-12)).unsqueeze(-1)
+    A_sym, q_sym, est = tracker.estimate_paper2_doppler_and_transition(
+        H_pilot=H_pilot,
+        snr_db=snr_db,
+        symbol_duration_s=symbol_duration_s,
+        beamformer=w_0,
+        ut_max_doppler_hz=ut_max_doppler_hz,
+        block_size=1,
+        coherent_beam=True,
+    )
+    return A_sym, q_sym, (H_hat_0, P_0), est
 
 
 def collect_environment(device: str) -> Dict[str, str]:
@@ -129,40 +188,41 @@ def run_experiment_1_small_mimo(
         doppler_mode="doppler_aware", doppler_residual_ratio=0.005,
     )
     frame_cfg = FrameConfig(data_rate_bps=960e3, frame_length=200)
-    kalman_cfg = KalmanConfig(block_size=1, a_mode="doppler_aware", init_csi_mode="pilot_ls")
+    kalman_cfg = KalmanConfig(block_size=1, a_mode="paper2_ls", num_doppler_pilots=15, init_csi_mode="pilot_ls")
+    S_p = kalman_cfg.num_doppler_pilots
 
     wrapper = OpenNTNChannelWrapper(ch_cfg, frame_cfg, device=device, precision="single")
     tracker = SBKalmanTracker(kalman_cfg)
-    A = tracker.build_transition_matrix(
-        num_tx_ant=2, symbol_duration_s=frame_cfg.symbol_duration_s,
-        estimated_sat_doppler_hz=wrapper.estimated_sat_doppler_hz,
-        ut_max_doppler_hz=_ut_doppler(ch_cfg), device=device, cdtype=wrapper.cdtype,
-    )
+    ut_fd = _ut_doppler(ch_cfg)
     print(
-        f"  fc=20 GHz | Full Sat Doppler={wrapper.full_sat_doppler_hz/1e3:.2f} kHz | "
-        f"Residual(0.5%)={wrapper.full_sat_doppler_hz*0.005/1e3:.2f} kHz | "
-        f"UT Doppler={_ut_doppler(ch_cfg):.1f} Hz"
+        f"  fc=20 GHz | True Full Sat Doppler={wrapper.full_sat_doppler_hz/1e3:.2f} kHz | "
+        f"Doppler Est=Paper 2 Eqs.(6)-(12) (S={S_p} ZC pilots, ZERO oracle) | "
+        f"UT Doppler={ut_fd:.1f} Hz"
     )
 
     # --- Part A: same channel realisation, three SNRs ---
     traj_snrs = [6.0, 12.0, 20.0]
     snr_colors = {6.0: "tab:orange", 12.0: "tab:blue", 20.0: "tab:purple"}
-    H_traj = wrapper.sample_channel(batch_size, frame_cfg.frame_length)
+    H_full_traj = wrapper.sample_channel(batch_size, S_p + frame_cfg.frame_length)
+    H_pil_traj, H_traj = H_full_traj[:, :S_p], H_full_traj[:, S_p:]
     bits_traj, syms_traj = wrapper.generate_qpsk_symbols(batch_size, frame_cfg.frame_length, 2)
-    q_traj = tracker.estimate_q_var_from_channel(H_traj, A)
     r_dom, t_dom = _pick_dominant_path(H_traj[0])
 
-    k_idx = torch.arange(frame_cfg.frame_length, device=device, dtype=torch.float32)
-    derot = torch.exp(-1j * 2.0 * np.pi * wrapper.estimated_sat_doppler_hz
-                      * frame_cfg.symbol_duration_s * k_idx)
-    z_true = (H_traj[0, :, r_dom, t_dom] * derot).cpu().numpy()
+    k_idx = torch.arange(frame_cfg.frame_length, device=device, dtype=torch.float64)
+    derot_true = torch.exp(
+        -1j * 2.0 * np.pi * wrapper.full_sat_doppler_hz * frame_cfg.symbol_duration_s * k_idx
+    ).to(wrapper.cdtype)
+    z_true = (H_traj[0, :, r_dom, t_dom] * derot_true).cpu().numpy()
 
     traj = {}
     for snr_t in traj_snrs:
+        A_est, q_est, init_st, _ = _mimo_init_and_paper2_doppler(
+            tracker, H_pil_traj, H_traj, snr_t, frame_cfg.symbol_duration_s, ut_fd
+        )
         traj[snr_t] = {
             m: tracker.run_mimo_multiplexing(
                 H_traj, bits_traj, syms_traj, snr_t, wrapper.hard_detect_qpsk,
-                wrapper.calc_ber, A, q_var=q_traj, mode=m,
+                wrapper.calc_ber, A_est, q_var=q_est, mode=m, init_state=init_st,
             )
             for m in ("ga_kalman", "sb_kalman")
         }
@@ -171,8 +231,8 @@ def run_experiment_1_small_mimo(
     # True channel is drawn lighter/thinner so the bold tracked channels stand out clearly
     fig, axes = plt.subplots(1, len(traj_snrs), figsize=(15.0, 5.4), sharex=True, sharey=True)
     for ax, snr_t in zip(axes, traj_snrs):
-        z_ga = (traj[snr_t]["ga_kalman"].h_hat_seq[0, :, r_dom, t_dom] * derot).cpu().numpy()
-        z_sb = (traj[snr_t]["sb_kalman"].h_hat_seq[0, :, r_dom, t_dom] * derot).cpu().numpy()
+        z_ga = (traj[snr_t]["ga_kalman"].h_hat_seq[0, :, r_dom, t_dom] * derot_true).cpu().numpy()
+        z_sb = (traj[snr_t]["sb_kalman"].h_hat_seq[0, :, r_dom, t_dom] * derot_true).cpu().numpy()
         ax.plot(z_true.real, z_true.imag, color="#8c969e", linestyle="-", lw=1.3, alpha=0.80,
                 zorder=2, label="True OpenNTN channel")
         ax.plot(z_ga.real, z_ga.imag, color="#0b6623", linestyle="--", lw=2.0, alpha=0.92,
@@ -192,9 +252,9 @@ def run_experiment_1_small_mimo(
     axes[0].set_ylabel("Im{h} (Doppler de-rotated)")
     axes[0].legend(fontsize=8.5, loc="best")
     fig.suptitle(
-        f"Exp. 1: Tracking of the dominant co-pol entry h[{r_dom},{t_dom}] "
-        "(2x2 dual-pol, NTN-CDL-C, 500 km, same channel for all SNRs)",
-        fontsize=11.5,
+        f"Exp. 1: Tracking of dominant co-pol h[{r_dom},{t_dom}] with Paper 2 Eqs. (6)-(12) Doppler Comp. "
+        "(2x2 dual-pol, NTN-CDL-C, 500 km)",
+        fontsize=11.3,
         y=0.98,
     )
     plt.tight_layout(rect=[0.0, 0.04, 1.0, 0.91])
@@ -204,22 +264,30 @@ def run_experiment_1_small_mimo(
     # --- Part B: SNR sweep ---
     ber = {m: np.zeros(len(snr_db_list)) for m in METHODS}
     mse = {m: np.zeros(len(snr_db_list)) for m in METHODS}
+    dop_mae = np.zeros(len(snr_db_list))
     for s_idx, snr_db in enumerate(snr_db_list):
         for _ in range(num_batches):
-            H_true = wrapper.sample_channel(batch_size, frame_cfg.frame_length)
+            H_full = wrapper.sample_channel(batch_size, S_p + frame_cfg.frame_length)
+            H_pil, H_true = H_full[:, :S_p], H_full[:, S_p:]
             bits_true, syms_true = wrapper.generate_qpsk_symbols(batch_size, frame_cfg.frame_length, 2)
-            q_cal = tracker.estimate_q_var_from_channel(H_true, A)
+            A_est, q_est, init_st, est = _mimo_init_and_paper2_doppler(
+                tracker, H_pil, H_true, snr_db, frame_cfg.symbol_duration_s, ut_fd
+            )
+            dop_mae[s_idx] += _doppler_mae_hz(
+                wrapper.full_sat_doppler_hz, est.nu_hat_hz, frame_cfg.symbol_duration_s
+            ) / num_batches
             for m in METHODS:
                 res = tracker.run_mimo_multiplexing(
                     H_true, bits_true, syms_true, snr_db, wrapper.hard_detect_qpsk,
-                    wrapper.calc_ber, A, q_var=q_cal, mode=m,
+                    wrapper.calc_ber, A_est, q_var=q_est, mode=m, init_state=init_st,
                 )
                 ber[m][s_idx] += res.ber / num_batches
                 mse[m][s_idx] += res.avg_mse / num_batches
         print(
             f"  SNR={snr_db:4.1f} dB | BER: Perf={ber['perfect_csi'][s_idx]:.2e}, "
             f"GA={ber['ga_kalman'][s_idx]:.2e}, SB={ber['sb_kalman'][s_idx]:.2e} | "
-            f"NMSE: GA={mse['ga_kalman'][s_idx]:.4f}, SB={mse['sb_kalman'][s_idx]:.4f}"
+            f"NMSE: GA={mse['ga_kalman'][s_idx]:.4f}, SB={mse['sb_kalman'][s_idx]:.4f} | "
+            f"P2 Doppler MAE={dop_mae[s_idx]:6.1f} Hz"
         )
 
     # Fig. 2 (combined): Per-symbol NMSE | BER vs. SNR | Frame-average NMSE vs. SNR
@@ -313,7 +381,8 @@ def run_experiment_2a_leo_mmimo(
     all_ber = {h: {m: np.zeros(len(snr_db_list)) for m in METHODS} for h in altitudes_km}
     all_mse = {h: {m: np.zeros(len(snr_db_list)) for m in METHODS} for h in altitudes_km}
     frame_cfg = FrameConfig(data_rate_bps=960e3, frame_length=200)
-    kalman_cfg = KalmanConfig(block_size=1, a_mode="doppler_aware", init_csi_mode="pilot_ls")
+    kalman_cfg = KalmanConfig(block_size=1, a_mode="paper2_ls", num_doppler_pilots=15, init_csi_mode="pilot_ls")
+    S_p = kalman_cfg.num_doppler_pilots
 
     for h_km in altitudes_km:
         configure_sionna(device, precision="single", seed=seed + h_km)
@@ -327,30 +396,35 @@ def run_experiment_2a_leo_mmimo(
         )
         wrapper = OpenNTNChannelWrapper(ch_cfg, frame_cfg, device=device, precision="single")
         tracker = SBKalmanTracker(kalman_cfg)
-        A = tracker.build_transition_matrix(
-            ch_cfg.num_tx_ant, frame_cfg.symbol_duration_s, wrapper.estimated_sat_doppler_hz,
-            _ut_doppler(ch_cfg), device, wrapper.cdtype,
-        )
+        ut_fd = _ut_doppler(ch_cfg)
         print(
-            f"\n  [h = {h_km} km] Full Sat Doppler = {wrapper.full_sat_doppler_hz/1e3:.2f} kHz | "
-            f"Residual (0.5%) = {wrapper.full_sat_doppler_hz*0.005/1e3:.2f} kHz"
+            f"\n  [h = {h_km} km] True Full Sat Doppler = {wrapper.full_sat_doppler_hz/1e3:.2f} kHz | "
+            f"Doppler Est = Paper 2 Eqs. (6)-(12) (S={S_p} ZC pilots, ZERO oracle)"
         )
         for s_idx, snr_db in enumerate(snr_db_list):
+            dop_mae = 0.0
             for _ in range(num_batches):
-                H_true = wrapper.sample_channel(batch_size, frame_cfg.frame_length)
+                H_full = wrapper.sample_channel(batch_size, S_p + frame_cfg.frame_length)
+                H_pil, H_true = H_full[:, :S_p], H_full[:, S_p:]
                 bits_true, syms_true = wrapper.generate_qpsk_symbols(batch_size, frame_cfg.frame_length, 1)
-                q_cal = tracker.estimate_q_var_from_channel(H_true, A, coherent_beam=True)
+                A_est, q_est, init_st, est = _miso_init_and_paper2_doppler(
+                    tracker, H_pil, H_true, snr_db, frame_cfg.symbol_duration_s, ut_fd
+                )
+                dop_mae += _doppler_mae_hz(
+                    wrapper.full_sat_doppler_hz, est.nu_hat_hz, frame_cfg.symbol_duration_s
+                ) / num_batches
                 for m in METHODS:
                     res = tracker.run_miso_beamformed(
                         H_true, bits_true, syms_true, snr_db, wrapper.hard_detect_qpsk,
-                        wrapper.calc_ber, A, q_var=q_cal, mode=m,
+                        wrapper.calc_ber, A_est, q_var=q_est, mode=m, init_state=init_st,
                     )
                     all_ber[h_km][m][s_idx] += res.ber / num_batches
                     all_mse[h_km][m][s_idx] += res.avg_mse / num_batches
             print(
                 f"    SNR={snr_db:4.1f} dB | BER: Perf={all_ber[h_km]['perfect_csi'][s_idx]:.2e}, "
                 f"GA={all_ber[h_km]['ga_kalman'][s_idx]:.2e}, SB={all_ber[h_km]['sb_kalman'][s_idx]:.2e} | "
-                f"NMSE: GA={all_mse[h_km]['ga_kalman'][s_idx]:.4f}, SB={all_mse[h_km]['sb_kalman'][s_idx]:.4f}"
+                f"NMSE: GA={all_mse[h_km]['ga_kalman'][s_idx]:.4f}, SB={all_mse[h_km]['sb_kalman'][s_idx]:.4f} | "
+                f"P2 MAE={dop_mae:5.1f} Hz"
             )
 
     snr_arr = np.asarray(snr_db_list)
@@ -366,10 +440,10 @@ def run_experiment_2a_leo_mmimo(
         for m in ("ga_kalman", "sb_kalman"):
             axes[1].semilogy(snr_arr, all_mse[h_km][m], ls_exp2[m], marker=MARKER[m],
                              color=c, lw=2.0, ms=5.5, label=f"{LABEL[m]}, h={h_km} km")
-    axes[0].set_title(f"Exp. 2(a): BER vs. SNR ({upa_side}x{upa_side} UPA, NTN-CDL-C)")
+    axes[0].set_title(f"Exp. 2(a): BER vs. SNR ({upa_side}x{upa_side} UPA, Paper 2 LS Comp.)")
     axes[0].set_ylabel("Uncoded QPSK BER")
     axes[0].set_ylim(1e-5, 1.0)
-    axes[1].set_title("Exp. 2(a): Channel NMSE vs. SNR")
+    axes[1].set_title("Exp. 2(a): Channel NMSE vs. SNR (Paper 2 LS Comp.)")
     axes[1].set_ylabel("Frame-average NMSE")
     axes[1].text(
         0.04, 0.06, "Note: Perfect CSI has NMSE $\\equiv 0$\n(ideal lower bound; not plottable on log scale)",
@@ -405,7 +479,8 @@ def run_experiment_2b_complexity(device: str, seed: int) -> Dict[str, np.ndarray
                ("4x4 UPA (N_t=16)", 4, 4, "single"), ("8x8 UPA (N_t=64)", 8, 8, "single"),
                ("16x16 UPA (N_t=256)", 16, 16, "single")]
     frame_cfg = FrameConfig(data_rate_bps=960e3, frame_length=200)
-    kalman_cfg = KalmanConfig(block_size=1, a_mode="doppler_aware", init_csi_mode="perfect_t0")
+    kalman_cfg = KalmanConfig(block_size=1, a_mode="paper2_ls", num_doppler_pilots=15, init_csi_mode="pilot_ls")
+    S_p = kalman_cfg.num_doppler_pilots
     nt_list, time_list, time_perf_list, cov_list = [], [], [], []
 
     for label, rows, cols, pol in configs:
@@ -419,17 +494,18 @@ def run_experiment_2b_complexity(device: str, seed: int) -> Dict[str, np.ndarray
         tracker = SBKalmanTracker(kalman_cfg)
         n_t = ch_cfg.num_tx_ant
         b_bench = 4
-        H_true = wrapper.sample_channel(b_bench, frame_cfg.frame_length)
+        H_full = wrapper.sample_channel(b_bench, S_p + frame_cfg.frame_length)
+        H_pil, H_true = H_full[:, :S_p], H_full[:, S_p:]
         bits_true, syms_true = wrapper.generate_qpsk_symbols(b_bench, frame_cfg.frame_length, 1)
-        A = tracker.build_transition_matrix(
-            n_t, frame_cfg.symbol_duration_s, wrapper.estimated_sat_doppler_hz,
-            _ut_doppler(ch_cfg), device, wrapper.cdtype,
+        A_est, q_est, init_st, _ = _miso_init_and_paper2_doppler(
+            tracker, H_pil, H_true, 10.0, frame_cfg.symbol_duration_s, _ut_doppler(ch_cfg)
         )
-        q_cal = tracker.estimate_q_var_from_channel(H_true, A, coherent_beam=True)
 
         def _run(mode: str):
-            tracker.run_miso_beamformed(H_true, bits_true, syms_true, 10.0, wrapper.hard_detect_qpsk,
-                                        wrapper.calc_ber, A, q_cal, mode=mode)
+            tracker.run_miso_beamformed(
+                H_true, bits_true, syms_true, 10.0, wrapper.hard_detect_qpsk,
+                wrapper.calc_ber, A_est, q_est, mode=mode, init_state=init_st,
+            )
 
         _run("sb_kalman")
         _run("perfect_csi")
@@ -510,7 +586,8 @@ def run_experiment_3_random_mmimo(
     scenarios = [("dense_urban", "Dense Urban"), ("urban", "Urban"), ("sub_urban", "Sub-Urban")]
     sc_color = {"dense_urban": "tab:red", "urban": "tab:blue", "sub_urban": "tab:green"}
     frame_cfg = FrameConfig(data_rate_bps=960e3, frame_length=200)
-    kalman_cfg = KalmanConfig(block_size=1, a_mode="doppler_aware", init_csi_mode="pilot_ls")
+    kalman_cfg = KalmanConfig(block_size=1, a_mode="paper2_ls", num_doppler_pilots=15, init_csi_mode="pilot_ls")
+    S_p = kalman_cfg.num_doppler_pilots
     tracker = SBKalmanTracker(kalman_cfg)
     snr_arr = np.asarray(snr_db_list)
     if snr_ref_db not in snr_db_list:
@@ -533,22 +610,26 @@ def run_experiment_3_random_mmimo(
         nmse = {m: [[] for _ in snr_db_list] for m in METHODS}
         berl = {m: [[] for _ in snr_db_list] for m in METHODS}
         speeds, los_l, nu_l = [], [], []
+        dop_mae_snr = np.zeros(len(snr_db_list))
         t_start = time.perf_counter()
         for _ in range(num_drops):
-            H_true = wrapper.sample_channel(num_topologies, frame_cfg.frame_length)
-            info = wrapper.last_link_info
-            A = tracker.build_batched_transition_matrix(
-                n_t, frame_cfg.symbol_duration_s, info["est_sat_doppler_hz"],
-                info["ut_max_doppler_hz"], wrapper.cdtype,
-            )
-            q_link = tracker.estimate_q_var_from_channel(H_true, A, coherent_beam=True, per_link=True)
+            H_full = wrapper.sample_channel(num_topologies, S_p + frame_cfg.frame_length)
+            H_pil, H_true = H_full[:, :S_p], H_full[:, S_p:]
+            info = wrapper.last_link_info  # Ground-truth telemetry ONLY (never fed to Kalman!)
             n_links = H_true.shape[0]
             bits_true, syms_true = wrapper.generate_qpsk_symbols(n_links, frame_cfg.frame_length, 1)
             for s_idx, snr_db in enumerate(snr_db_list):
+                A_est, q_est, init_st, est = _miso_init_and_paper2_doppler(
+                    tracker, H_pil, H_true, snr_db, frame_cfg.symbol_duration_s,
+                    ut_max_doppler_hz=0.0,
+                )
+                dop_mae_snr[s_idx] += _doppler_mae_hz(
+                    info["sat_doppler_hz"], est.nu_hat_hz, frame_cfg.symbol_duration_s
+                ) / num_drops
                 for m in METHODS:
                     res = tracker.run_miso_beamformed(
                         H_true, bits_true, syms_true, snr_db, wrapper.hard_detect_qpsk,
-                        wrapper.calc_ber, A, q_var=q_link, mode=m,
+                        wrapper.calc_ber, A_est, q_var=q_est, mode=m, init_state=init_st,
                     )
                     nmse[m][s_idx].append(res.nmse_per_link.cpu().numpy())
                     berl[m][s_idx].append(res.ber_per_link.cpu().numpy())
@@ -556,21 +637,22 @@ def run_experiment_3_random_mmimo(
             los_l.append(info["los"].cpu().numpy())
             nu_l.append(info["sat_doppler_hz"].cpu().numpy())
         d = {"speed_kmh": np.concatenate(speeds), "los": np.concatenate(los_l),
-             "sat_doppler_hz": np.concatenate(nu_l)}
+             "sat_doppler_hz": np.concatenate(nu_l), "doppler_mae_hz": dop_mae_snr}
         for m in METHODS:
             d[f"nmse_{m}"] = np.stack([np.concatenate(x) for x in nmse[m]])
             d[f"ber_{m}"] = np.stack([np.concatenate(x) for x in berl[m]])
         store[sc] = d
         print(f"  [{sc_name}] links={d['speed_kmh'].size}, LoS fraction={d['los'].mean():.2f}, "
               f"|nu_sat| in [{np.abs(d['sat_doppler_hz']).min()/1e3:.1f}, "
-              f"{np.abs(d['sat_doppler_hz']).max()/1e3:.1f}] kHz, "
+              f"{np.abs(d['sat_doppler_hz']).max()/1e3:.1f}] kHz (Paper 2 LS, ZERO oracle), "
               f"time={time.perf_counter()-t_start:.1f}s")
         for s_idx, snr_db in enumerate(snr_db_list):
             print(f"    SNR={snr_db:4.1f} dB | mean BER: "
                   + ", ".join(f"{m.split('_')[0]}={d[f'ber_{m}'][s_idx].mean():.2e}" for m in METHODS)
                   + " | mean NMSE: "
                   + ", ".join(f"{m.split('_')[0]}={d[f'nmse_{m}'][s_idx].mean():.4f}"
-                              for m in ("ga_kalman", "sb_kalman")))
+                              for m in ("ga_kalman", "sb_kalman"))
+                  + f" | P2 MAE={dop_mae_snr[s_idx]:6.1f} Hz")
 
     # ---- Fig. 1: BER vs SNR split into 3 clean panels (one per scenario) ----
     m_style = {
@@ -724,14 +806,15 @@ def run_experiment_4_bb_kalman_small_mimo(
         doppler_mode="doppler_aware", doppler_residual_ratio=0.001,
     )
     frame_cfg = FrameConfig(data_rate_bps=960e3, frame_length=200)
-    kalman_cfg = KalmanConfig(block_size=1, a_mode="doppler_aware", init_csi_mode="pilot_ls")
+    kalman_cfg = KalmanConfig(block_size=1, a_mode="paper2_ls", num_doppler_pilots=15, init_csi_mode="pilot_ls")
+    S_p = kalman_cfg.num_doppler_pilots
 
     wrapper = OpenNTNChannelWrapper(ch_cfg, frame_cfg, device=device, precision="single")
     tracker = SBKalmanTracker(kalman_cfg)
-    A = tracker.build_transition_matrix(
-        num_tx_ant=2, symbol_duration_s=frame_cfg.symbol_duration_s,
-        estimated_sat_doppler_hz=wrapper.estimated_sat_doppler_hz,
-        ut_max_doppler_hz=_ut_doppler(ch_cfg), device=device, cdtype=wrapper.cdtype,
+    ut_fd = _ut_doppler(ch_cfg)
+    print(
+        f"  fc=20 GHz | True Full Sat Doppler={wrapper.full_sat_doppler_hz/1e3:.2f} kHz | "
+        f"Doppler Est=Paper 2 Eqs.(6)-(12) (S={S_p} ZC pilots, ZERO oracle)"
     )
 
     # --- Part A: SNR sweep comparing Perfect CSI, SB-Kalman (B=1), BB-Kalman (B=2,5,10,20) ---
@@ -739,20 +822,30 @@ def run_experiment_4_bb_kalman_small_mimo(
     ber_perf = np.zeros(len(snr_db_list))
     ber_b = {B: np.zeros(len(snr_db_list)) for B in b_snr_list}
     mse_b = {B: np.zeros(len(snr_db_list)) for B in b_snr_list}
+    dop_mae = np.zeros(len(snr_db_list))
 
     for s_idx, snr_db in enumerate(snr_db_list):
         for _ in range(num_batches):
-            H_true = wrapper.sample_channel(batch_size, frame_cfg.frame_length)
+            H_full = wrapper.sample_channel(batch_size, S_p + frame_cfg.frame_length)
+            H_pil, H_true = H_full[:, :S_p], H_full[:, S_p:]
             bits_true, syms_true = wrapper.generate_qpsk_symbols(batch_size, frame_cfg.frame_length, 2)
+            A_est, q_sym, init_st, est = _mimo_init_and_paper2_doppler(
+                tracker, H_pil, H_true, snr_db, frame_cfg.symbol_duration_s, ut_fd
+            )
+            dop_mae[s_idx] += _doppler_mae_hz(
+                wrapper.full_sat_doppler_hz, est.nu_hat_hz, frame_cfg.symbol_duration_s
+            ) / num_batches
             res_p = tracker.run_mimo_block_kalman(
                 H_true, bits_true, syms_true, snr_db, wrapper.hard_detect_qpsk,
-                wrapper.calc_ber, A, block_size=1, mode="perfect_csi",
+                wrapper.calc_ber, A_est, block_size=1, mode="perfect_csi",
             )
             ber_perf[s_idx] += res_p.ber / num_batches
             for B in b_snr_list:
+                q_blk = (q_sym * float(B ** 2)).clamp_min(1e-7)
                 res = tracker.run_mimo_block_kalman(
                     H_true, bits_true, syms_true, snr_db, wrapper.hard_detect_qpsk,
-                    wrapper.calc_ber, A, block_size=B, mode="bb_kalman",
+                    wrapper.calc_ber, A_est, block_size=B, q_var=q_blk, mode="bb_kalman",
+                    init_state=init_st,
                 )
                 ber_b[B][s_idx] += res.ber / num_batches
                 mse_b[B][s_idx] += res.avg_mse / num_batches
@@ -761,6 +854,7 @@ def run_experiment_4_bb_kalman_small_mimo(
             + ", ".join(f"B={B}:{ber_b[B][s_idx]:.2e}" for B in b_snr_list)
             + " | NMSE: "
             + ", ".join(f"B={B}:{mse_b[B][s_idx]:.4f}" for B in (1, 5, 10))
+            + f" | P2 MAE={dop_mae[s_idx]:5.1f} Hz"
         )
 
     snr_arr = np.asarray(snr_db_list)
@@ -780,10 +874,10 @@ def run_experiment_4_bb_kalman_small_mimo(
                          color=c, lw=lw, ms=5.5, label=lbl)
         axes[1].semilogy(snr_arr, mse_b[B], linestyle=ls, marker=mk,
                          color=c, lw=lw, ms=5.5, label=lbl)
-    axes[0].set_title("Exp. 4: 2x2 MIMO BER vs. SNR (SB vs. BB-Kalman)")
+    axes[0].set_title("Exp. 4: 2x2 MIMO BER vs. SNR (Paper 2 LS Comp. SB vs. BB)")
     axes[0].set_ylabel("Uncoded QPSK BER")
     axes[0].set_ylim(1e-5, 1.0)
-    axes[1].set_title("Exp. 4: 2x2 MIMO Channel NMSE vs. SNR (SB vs. BB-Kalman)")
+    axes[1].set_title("Exp. 4: 2x2 MIMO NMSE vs. SNR (Paper 2 LS Comp. SB vs. BB)")
     axes[1].set_ylabel("Frame-average NMSE")
     axes[1].text(
         0.04, 0.06, "Note: Perfect CSI has NMSE $\\equiv 0$\n(ideal lower bound; not plottable on log scale)",
@@ -805,25 +899,38 @@ def run_experiment_4_bb_kalman_small_mimo(
     sweep_mse = {s: np.zeros(len(b_sweep)) for s in sweep_snrs}
     sweep_ms = np.zeros(len(b_sweep))
 
-    H_sw = wrapper.sample_channel(batch_size * 2, frame_cfg.frame_length)
+    H_sw_full = wrapper.sample_channel(batch_size * 2, S_p + frame_cfg.frame_length)
+    H_sw_pil, H_sw = H_sw_full[:, :S_p], H_sw_full[:, S_p:]
     bits_sw, syms_sw = wrapper.generate_qpsk_symbols(batch_size * 2, frame_cfg.frame_length, 2)
-    print("\n  [Block-Length Tradeoff Sweep (F=200)]")
+    sw_prep = {
+        s_db: _mimo_init_and_paper2_doppler(
+            tracker, H_sw_pil, H_sw, s_db, frame_cfg.symbol_duration_s, ut_fd
+        )
+        for s_db in sweep_snrs
+    }
+    print("\n  [Block-Length Tradeoff Sweep (F=200, Paper 2 Eqs. 6-12 Doppler Comp.)]")
     for b_idx, B in enumerate(b_sweep):
         for s_db in sweep_snrs:
+            A_s, q_s, init_s, _ = sw_prep[s_db]
+            q_blk = (q_s * float(B ** 2)).clamp_min(1e-7)
             res = tracker.run_mimo_block_kalman(
                 H_sw, bits_sw, syms_sw, s_db, wrapper.hard_detect_qpsk,
-                wrapper.calc_ber, A, block_size=B, mode="bb_kalman",
+                wrapper.calc_ber, A_s, block_size=B, q_var=q_blk, mode="bb_kalman",
+                init_state=init_s,
             )
             sweep_ber[s_db][b_idx] = res.ber
             sweep_mse[s_db][b_idx] = res.avg_mse
         # Wall-clock timing at SNR = 15 dB
+        A_15, q_15, init_15, _ = sw_prep[15.0]
+        q_blk15 = (q_15 * float(B ** 2)).clamp_min(1e-7)
         _sync_if_cuda(device)
         n_rep = 3
         t0 = time.perf_counter()
         for _ in range(n_rep):
             tracker.run_mimo_block_kalman(
                 H_sw, bits_sw, syms_sw, 15.0, wrapper.hard_detect_qpsk,
-                wrapper.calc_ber, A, block_size=B, mode="bb_kalman",
+                wrapper.calc_ber, A_15, block_size=B, q_var=q_blk15, mode="bb_kalman",
+                init_state=init_15,
             )
         _sync_if_cuda(device)
         sweep_ms[b_idx] = (time.perf_counter() - t0) * 1e3 / (n_rep * H_sw.shape[0])
@@ -938,7 +1045,8 @@ def run_experiment_5_mmimo_random_bb_mse_vs_snr(
         ut_speed_max_kmh=30.0, indoor_probability=0.0, sys_los=None, point_bs_at_ut=True,
     )
     frame_cfg = FrameConfig(data_rate_bps=960e3, frame_length=200)
-    kalman_cfg = KalmanConfig(block_size=1, a_mode="doppler_aware", init_csi_mode="pilot_ls")
+    kalman_cfg = KalmanConfig(block_size=1, a_mode="paper2_ls", num_doppler_pilots=15, init_csi_mode="pilot_ls")
+    S_p = kalman_cfg.num_doppler_pilots
     wrapper = OpenNTNChannelWrapper(ch_cfg, frame_cfg, device=device, precision="single")
     tracker = SBKalmanTracker(kalman_cfg)
 
@@ -949,41 +1057,40 @@ def run_experiment_5_mmimo_random_bb_mse_vs_snr(
     ber_store = {B: [[] for _ in snr_db_list] for B in b_list}
     ber_perf_store = [[] for _ in snr_db_list]
     los_list = []
+    dop_mae = np.zeros(len(snr_db_list))
     time_ms = {B: 0.0 for B in b_list}
     total_links = 0
 
     for _ in range(num_drops):
-        H_true = wrapper.sample_channel(num_topologies, frame_cfg.frame_length)
-        info = wrapper.last_link_info
-        A = tracker.build_batched_transition_matrix(
-            n_t, frame_cfg.symbol_duration_s, info["est_sat_doppler_hz"],
-            info["ut_max_doppler_hz"], wrapper.cdtype,
-        )
+        H_full = wrapper.sample_channel(num_topologies, S_p + frame_cfg.frame_length)
+        H_pil, H_true = H_full[:, :S_p], H_full[:, S_p:]
+        info = wrapper.last_link_info  # Ground-truth telemetry ONLY (never fed to Kalman!)
         n_links = H_true.shape[0]
         total_links += n_links
         los_list.append(info["los"].cpu().numpy())
         bits_true, syms_true = wrapper.generate_qpsk_symbols(n_links, frame_cfg.frame_length, 1)
 
-        # Precompute per-link Q_blk for each block size B
-        q_by_b = {}
-        for B in b_list:
-            A_blk = torch.linalg.matrix_power(A, B)
-            q_by_b[B] = tracker.estimate_q_var_from_channel(
-                H_true, A_blk, coherent_beam=True, per_link=True, step=B
-            )
-
         for s_idx, snr_db in enumerate(snr_db_list):
+            A_est, q_sym, init_st, est = _miso_init_and_paper2_doppler(
+                tracker, H_pil, H_true, snr_db, frame_cfg.symbol_duration_s,
+                ut_max_doppler_hz=0.0,
+            )
+            dop_mae[s_idx] += _doppler_mae_hz(
+                info["sat_doppler_hz"], est.nu_hat_hz, frame_cfg.symbol_duration_s
+            ) / num_drops
             res_p = tracker.run_miso_block_kalman(
                 H_true, bits_true, syms_true, snr_db, wrapper.hard_detect_qpsk,
-                wrapper.calc_ber, A, block_size=1, mode="perfect_csi",
+                wrapper.calc_ber, A_est, block_size=1, mode="perfect_csi",
             )
             ber_perf_store[s_idx].append(res_p.ber_per_link.cpu().numpy())
             for B in b_list:
+                q_blk = (q_sym * float(B ** 2)).clamp_min(1e-7)
                 _sync_if_cuda(device)
                 t0 = time.perf_counter()
                 res = tracker.run_miso_block_kalman(
                     H_true, bits_true, syms_true, snr_db, wrapper.hard_detect_qpsk,
-                    wrapper.calc_ber, A, block_size=B, q_var=q_by_b[B], mode="bb_kalman",
+                    wrapper.calc_ber, A_est, block_size=B, q_var=q_blk, mode="bb_kalman",
+                    init_state=init_st,
                 )
                 _sync_if_cuda(device)
                 if s_idx == i_ref:
@@ -998,11 +1105,13 @@ def run_experiment_5_mmimo_random_bb_mse_vs_snr(
     for B in b_list:
         time_ms[B] /= float(total_links)
 
-    print(f"  [SubUrban Random Topologies] total links={total_links}, LoS={los_all.mean():.2f}")
+    print(f"  [SubUrban Random Topologies] total links={total_links}, LoS={los_all.mean():.2f} "
+          f"(Paper 2 Eqs. 6-12 Doppler Comp., S={S_p} ZC pilots, ZERO oracle)")
     for s_idx, snr_db in enumerate(snr_db_list):
         print(
             f"    SNR={snr_db:4.1f} dB | mean NMSE: "
             + ", ".join(f"B={B}:{nmse_mat[B][s_idx].mean():.4f}" for B in b_list)
+            + f" | P2 MAE={dop_mae[s_idx]:5.1f} Hz"
         )
 
     # ---- Fig. 1 (Paper 1 Fig. 5): Mean NMSE vs. SNR & BER vs. SNR ----
@@ -1020,7 +1129,7 @@ def run_experiment_5_mmimo_random_bb_mse_vs_snr(
         c, ls, mk, lw, lbl = styles_5[B]
         axes[0].semilogy(snr_arr, nmse_mat[B].mean(axis=1), linestyle=ls, marker=mk,
                          color=c, lw=lw, ms=5.5, label=lbl)
-    axes[0].set_title(f"(a) Channel NMSE vs. SNR — Paper 1 Fig. 5 ({upa_side}x{upa_side} UPA)")
+    axes[0].set_title(f"(a) Channel NMSE vs. SNR — Paper 2 LS Comp. ({upa_side}x{upa_side} UPA)")
     axes[0].set_ylabel("Mean Frame-Average NMSE")
     axes[0].text(
         0.04, 0.06, "Note: Perfect CSI has NMSE $\\equiv 0$\n(not plottable on log scale)",
@@ -1044,8 +1153,8 @@ def run_experiment_5_mmimo_random_bb_mse_vs_snr(
         ax.legend(fontsize=7.8, loc="upper right" if ax is axes[0] else "lower left")
 
     fig.suptitle(
-        f"Exp. 5: Massive MIMO Random-Topology BB-Kalman vs. SB-Kalman (OpenNTN SubUrban, {upa_side}x{upa_side} UPA)",
-        fontsize=11.8, y=0.98,
+        f"Exp. 5: Random-Topology mMIMO BB vs. SB-Kalman with Paper 2 Eqs. (6)-(12) Doppler Comp. ({upa_side}x{upa_side} UPA)",
+        fontsize=11.4, y=0.98,
     )
     plt.tight_layout(rect=[0.0, 0.0, 1.0, 0.94])
     fig.savefig(out_dir / "exp5_fig1_mmimo_random_mse_vs_snr.png", dpi=170)

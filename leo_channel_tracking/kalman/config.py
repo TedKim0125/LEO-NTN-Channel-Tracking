@@ -107,8 +107,12 @@ class KalmanConfig:
     block_size: int = 1                     # 1 => Symbol-Based (SB) Kalman
     # State transition matrix mode:
     # - "identity": A = I (Ref. [14] random walk)
-    # - "doppler_aware": A = alpha_ut * exp(j 2 pi nu_sat_hat T_s) * I
-    a_mode: Literal["identity", "doppler_aware"] = "doppler_aware"
+    # - "doppler_aware": A = alpha_ut * exp(j 2 pi nu_sat_hat T_s) * I (ephemeris/oracle ref)
+    # - "paper2_ls": A built from Paper 2 Eqs. (6)-(12) pilot PB-MMSE + Phase-Time LS
+    #   Doppler estimation & compensation (zero oracle Doppler knowledge)
+    a_mode: Literal["identity", "doppler_aware", "paper2_ls"] = "doppler_aware"
+    # Length S of frame-start Zadoff-Chu pilot preamble for Paper 2 Eqs. (6)-(12) (Table I: S=15)
+    num_doppler_pilots: int = 15
     # Process noise covariance Q = q_var * I; if None, automatically calibrated
     # from the channel step variance over one symbol period.
     q_var: Optional[float] = None

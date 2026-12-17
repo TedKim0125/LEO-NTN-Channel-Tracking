@@ -114,3 +114,28 @@ def test_paper2_estimators_hierarchy_and_kalman_bb_interface():
     # Under rapid uncompensated Doppler, BB-Kalman (B=3) degrades vs SB-Kalman (B=1) as noted in Paper 2 Sec. IV
     assert nmse_bb3 > nmse_kf1
     assert nmse_em < nmse_kf1
+
+    # NEW: Paper 2 Eqs. (6)-(12) Doppler-Compensated SB-Kalman (B=1) & BB-Kalman (B=2,3,5)
+    res_p2_b1 = kalman_beamspace_tracker(
+        y_flat, xp_flat, xd_flat, st1, s2_flat, ch.xi_16qam, cfg.ofdm_symbol_duration_s,
+        block_size=1, mode="dd_kalman", doppler_aided_a=True,
+    )
+    res_p2_b3 = kalman_beamspace_tracker(
+        y_flat, xp_flat, xd_flat, st1, s2_flat, ch.xi_16qam, cfg.ofdm_symbol_duration_s,
+        block_size=3, mode="dd_kalman", doppler_aided_a=True,
+    )
+    res_p2_b5 = kalman_beamspace_tracker(
+        y_flat, xp_flat, xd_flat, st1, s2_flat, ch.xi_16qam, cfg.ofdm_symbol_duration_s,
+        block_size=5, mode="dd_kalman", doppler_aided_a=True,
+    )
+    nmse_p2_b1 = compute_nmse(h_ref, res_p2_b1.h_hat_all)
+    nmse_p2_b3 = compute_nmse(h_ref, res_p2_b3.h_hat_all)
+    nmse_p2_b5 = compute_nmse(h_ref, res_p2_b5.h_hat_all)
+    # Full Eqs. (6)-(12) compensation must dramatically beat uncompensated Kalman AND Stage-1 PB-MMSE
+    assert nmse_p2_b1 < nmse_pb < nmse_kf1
+    assert nmse_p2_b3 < nmse_pb < nmse_bb3
+    assert nmse_p2_b5 < 0.08
+    # Refined full-frame Doppler MAE from compensated Kalman must improve over Stage-1 PB-MMSE
+    mae_p2_b1 = compute_doppler_mae(nu_ref, res_p2_b1.nu_hat_hz, cfg.ofdm_symbol_duration_s)
+    assert mae_p2_b1 < mae_pb
+

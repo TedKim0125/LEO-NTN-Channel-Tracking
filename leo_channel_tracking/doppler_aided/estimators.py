@@ -19,6 +19,13 @@ from typing import List, Optional, Tuple
 
 import torch
 
+from ..doppler_compensation import (
+    build_phase_time_pinv,
+    compensate_doppler,
+    estimate_doppler_phase_ls,
+    reconstruct_doppler,
+    unwrap_phase as _unwrap_last,
+)
 from ..kalman.tracker import kalman_step
 
 
@@ -37,48 +44,6 @@ class EstimatorResult:
     syms_hat: Optional[torch.Tensor] = None  # [N, S_d] hard detected 16-QAM data symbols
     h_iter_history: Optional[List[torch.Tensor]] = None   # per-iteration CSI (EM Fig. 1a)
     nu_iter_history: Optional[List[torch.Tensor]] = None  # per-iteration Doppler (EM)
-
-
-def _unwrap_last(angles: torch.Tensor) -> torch.Tensor:
-    """Vectorized 1D phase unwrap along the last dimension (float64)."""
-    diff = angles[..., 1:] - angles[..., :-1]
-    diff_mod = (diff + math.pi) % (2.0 * math.pi) - math.pi
-    # Preserve +pi edge convention matching numpy.unwrap
-    diff_mod = torch.where((diff_mod == -math.pi) & (diff > 0), torch.full_like(diff_mod, math.pi), diff_mod)
-    return torch.cat([angles[..., :1], angles[..., :1] + torch.cumsum(diff_mod, dim=-1)], dim=-1)
-
-
-def estimate_doppler_phase_ls(
-    h_seq: torch.Tensor,
-    X_pinv: torch.Tensor,
-    t_vec: torch.Tensor,
-    T_sd: float,
-    n_fft: int = 2048,
-) -> torch.Tensor:
-    """Paper 2 Eq. (10) Phase-Time Linear LS Doppler Estimator (Huang et al. [15]).
-
-    Uses zero-padded FFT coarse de-rotation before `unwrap(angle(.))` + exact Eq. (10)
-    linear regression `[2pi nu, phi]^T = X^dagger @ angle(h)` so high uncompensated
-    Doppler (~25 kHz) never suffers 2*pi phase-wrapping cycle slips.
-    """
-    h64 = h_seq.to(torch.complex128)  # [N, L]
-    spec = torch.fft.fft(h64, n=n_fft, dim=-1).abs()
-    freq_grid = torch.fft.fftfreq(n_fft, d=T_sd, device=h_seq.device, dtype=torch.float64)
-    nu0 = freq_grid[spec.argmax(dim=-1)]  # [N]
-
-    # De-rotate by coarse frequency so residual phase is smoothly centered near 0
-    h_derot = h64 * torch.exp(-1j * 2.0 * math.pi * nu0[:, None] * t_vec[None, :])
-    ang_unwrap = _unwrap_last(torch.angle(h_derot))  # [N, L]
-
-    # Exact Eq. (10): [2*pi*d_nu, phi]^T = X^dagger @ ang_unwrap
-    params = torch.matmul(ang_unwrap, X_pinv.T)  # [N, 2]
-    d_nu = params[:, 0] / (2.0 * math.pi)
-    nu_est = nu0 + d_nu
-
-    # Fold into principal Nyquist interval [-1/(2*T_sd), +1/(2*T_sd))
-    f_nyq = 0.5 / T_sd
-    nu_est = ((nu_est + f_nyq) % (2.0 * f_nyq)) - f_nyq
-    return nu_est
 
 
 def make_legendre_projector(frame_length: int, device: str) -> torch.Tensor:
@@ -287,17 +252,24 @@ def kalman_beamspace_tracker(
     - When `block_size == 1`: degenerates identically to Symbol-Based Kalman (SB-Kalman),
       matching Paper 2's Kalman [4] (`mode="dd_kalman"`) and GA-Kalman (`mode="ga_kalman"`).
     - When `block_size > 1`: executes Paper 1 Block-Based Kalman (BB-Kalman) grouping B
-      consecutive OFDM symbols per Kalman update (preserving the future BB-Kalman interface!).
+      consecutive OFDM symbols per Kalman update.
 
-    Notes matching Paper 2 Sec. I & IV:
-    - Under uncompensated Doppler (`doppler_aided_a=False`, default for Paper 2 Fig. 1(b)),
-      Paper 1 [4]'s Kalman tracker lacks prior Doppler/position knowledge and therefore uses
-      a real-valued AR(1) transition matrix A = 0.99 * I with large process noise Q = 2.0.
-    - Setting `doppler_aided_a=True` feeds Paper 2 Stage-1 estimated Doppler `nu_hat_pb` into
-      A_sym = exp(j 2pi nu_hat_pb T_sd) for ablation studies comparing Doppler-aided SB/BB-Kalman.
-    - Pilot symbols s = 1..S use known Zadoff-Chu symbols; data symbols s = S+1..S_tot use
-      detected 16-QAM symbols (`dd_kalman`, detected from `h_pred_MMSE` per Paper 2 p. 3730)
-      or true transmitted symbols (`ga_kalman`).
+    Two Doppler modes:
+    1. `doppler_aided_a=False` (default — Paper 2 Fig. 1(b) baseline):
+       Uncompensated Paper 1 [4] Kalman with real AR(1) A = 0.99*I, Q = 2.0, and
+       open-loop `h_pred_MMSE` detected symbols (Paper 2 Sec. IV p. 3730).
+    2. `doppler_aided_a=True` (**Paper 2 Eqs. 6-12 Compensated SB/BB-Kalman**):
+       Uses ONLY Paper 2 Stage-1 pilot estimates (`PB-MMSE` -> Eq. 10 linear-regression
+       Doppler `nu_hat_hz` -> Eq. 11 de-rotated gain `alpha_hat` -> Eq. 12 prediction):
+         (a) De-rotates the entire received frame by `exp(-j 2*pi*nu_hat_hz * s * T_sd)`
+             so fast orbital Doppler is removed BEFORE Kalman tracking (satisfying
+             BB-Kalman's intra-block quasi-static assumption for B >= 1!).
+         (b) Initializes Kalman in the compensated domain at the pilot/data boundary
+             from Stage-1 Eq. (11) `alpha_hat` with covariance `P_0 = sigma_n^2 / S`.
+         (c) Uses analytical non-oracle CRLB process noise `Q_blk` (no `h_true` needed)
+             and closed-loop Kalman-prior MMSE 16-QAM equalization per block.
+         (d) Reconstructs full-frame CSI by multiplying back `exp(+j 2*pi*nu_hat_hz * s * T_sd)`
+             and refines the full-frame Doppler estimate via Paper 2 Eq. (10).
     """
     if block_size < 1:
         raise ValueError(f"block_size must be >= 1, got {block_size}")
@@ -316,26 +288,87 @@ def kalman_beamspace_tracker(
     sig2 = sigma_n2.to(torch.float64)  # [N]
 
     if doppler_aided_a:
-        phi_step = torch.exp(1j * 2.0 * math.pi * stage1.nu_hat_hz.to(torch.float64) * T_sd)
-        A_blk = torch.pow(phi_step, float(block_size)).view(N, 1, 1)
-        if q_var is not None:
-            q_blk = q_var.to(device=device, dtype=torch.float64).view(N, 1, 1)
-        elif h_true_for_q is not None and block_size < S_tot:
-            ht = h_true_for_q.to(cdtype)
-            diff = ht[:, block_size:] - A_blk.squeeze(-1) * ht[:, :-block_size]
-            q_blk = (diff.abs().square().mean(dim=-1) * 2.0).clamp_min(1e-5).view(N, 1, 1)
-        else:
-            q_step = (2.0 * math.pi * 120.0 * T_sd) ** 2 + 1e-4
-            q_blk = torch.full((N, 1, 1), q_step * (block_size**2), device=device, dtype=torch.float64)
+        # ------------------------------------------------------------------
+        # Paper 2 Eqs. (6)-(12) Doppler-Compensated SB/BB-Kalman (B >= 1)
+        # ------------------------------------------------------------------
+        nu_pb = stage1.nu_hat_hz.to(torch.float64)  # [N] from Paper 2 Eq. (10)
+        t_all = torch.arange(1, S_tot + 1, device=device, dtype=torch.float64) * T_sd
+        phase_pos = torch.exp(1j * 2.0 * math.pi * nu_pb[:, None] * t_all[None, :])  # [N, S_tot]
+
+        # (a) Full-frame Doppler compensation: y_comp = y_tilde * exp(-j 2*pi*nu_pb*t)
+        y_comp = y64 * phase_pos.conj()  # [N, S_tot]
+
+        # Analytical non-oracle per-symbol residual phase variance from Eq. (10) CRLB + UT Doppler
+        var_omega_crlb = (12.0 * sig2 / float(S * max(S * S - 1, 1))).clamp_min(1e-10)
+        var_omega_ut = (2.0 * math.pi * 50.0 * T_sd) ** 2
+        q_step_base = 2.5 * (var_omega_crlb + var_omega_ut)  # [N]
+
+        # (b) Initialize compensated Kalman state at s = S from Stage-1 Eq. (11) alpha_hat
+        h_hat_T = stage1.alpha_hat.to(cdtype).view(N, 1, 1)  # [N, 1, 1]
+        P_curr = (sig2 / float(S)).to(cdtype).view(N, 1, 1)
+        A_eye = torch.ones((N, 1, 1), device=device, dtype=cdtype)
+
+        # Pilot window [0..S-1] uses Paper 2 Eq. (12) prediction
+        h_chunks: List[torch.Tensor] = [stage1.h_pred_all[:, :S].to(cdtype)]
+        syms_hat_list: List[torch.Tensor] = []
+
+        # (c) Track residual channel aging across data window [S..S_tot-1] in blocks of B
+        for start in range(S, S_tot, block_size):
+            end = min(start + block_size, S_tot)
+            b_len = end - start
+            Y_comp_blk = y_comp[:, start:end].unsqueeze(-1)  # [N, b_len, 1]
+
+            if q_var is not None:
+                q_blk = q_var.to(device=device, dtype=torch.float64).view(N, 1, 1)
+            else:
+                # First data block bridges from pilot midpoint (S+1)/2 to block midpoint
+                eff_step = (0.5 * S + 0.5 * b_len) if start == S else float(b_len)
+                q_blk = (q_step_base * (eff_step ** 2)).clamp_min(1e-6).view(N, 1, 1)
+            Q_use = q_blk.to(cdtype)
+
+            # Closed-loop MMSE equalization in compensated domain using Kalman prior h_hat_T
+            h_prior = h_hat_T.squeeze(-1)  # [N, 1]
+            y_c_blk = y_comp[:, start:end]  # [N, b_len]
+            x_eq = (h_prior.conj() / (h_prior.abs().square() + sig2[:, None])) * y_c_blk
+            idx = (x_eq[:, :, None] - xi[None, None, :]).abs().argmin(dim=-1)
+            x_det_blk = xi[idx]  # [N, b_len]
+            syms_hat_list.append(x_det_blk)
+
+            d_idx0, d_idx1 = start - S, end - S
+            d_fb = x_d_true[:, d_idx0:d_idx1] if mode == "ga_kalman" else x_det_blk
+            D_blk = d_fb.unsqueeze(-1)  # [N, b_len, 1]
+            R_blk = torch.eye(b_len, device=device, dtype=cdtype).unsqueeze(0) * sig2.view(N, 1, 1)
+
+            # Shared `kalman_step` in the Doppler-compensated quasi-static domain (A = I)
+            h_hat_T, P_curr, _, _, _ = kalman_step(
+                h_hat_T, P_curr, Y_comp_blk, D_blk, A_eye, Q_use, R_blk
+            )
+
+            # (d) Reconstruct time-varying CSI across the block via exp(+j 2*pi*nu_pb*t)
+            h_post_blk = h_hat_T.squeeze(-1) * phase_pos[:, start:end]  # [N, b_len]
+            h_chunks.append(h_post_blk)
+
+        h_hat_all = torch.cat(h_chunks, dim=1)  # [N, S_tot]
+        syms_hat = torch.cat(syms_hat_list, dim=1) if syms_hat_list else None
+        # Refine full-frame Doppler estimate via Paper 2 Eq. (10) on tracked CSI
+        t_tot, X_tot_pinv = build_phase_time_pinv(S_tot, T_sd, device=device, start_index=1)
+        nu_refined = estimate_doppler_phase_ls(h_hat_all, X_tot_pinv, t_tot, T_sd)
+        return EstimatorResult(
+            h_hat_all=h_hat_all.to(y_tilde.dtype),
+            nu_hat_hz=nu_refined,
+            syms_hat=syms_hat.to(y_tilde.dtype) if syms_hat is not None else None,
+        )
+
+    # ------------------------------------------------------------------
+    # Standard Paper 1 [4] Uncompensated Kalman (Paper 2 Fig. 1(b) baseline)
+    # ------------------------------------------------------------------
+    phi_step = torch.full((N,), 0.99, device=device, dtype=cdtype)
+    A_blk = torch.full((N, 1, 1), 0.99**block_size, device=device, dtype=cdtype)
+    if q_var is not None:
+        q_blk = q_var.to(device=device, dtype=torch.float64).view(N, 1, 1)
     else:
-        # Standard Paper 1 [4] uncompensated Kalman (no satellite Doppler in A)
-        phi_step = torch.full((N,), 0.99, device=device, dtype=cdtype)
-        A_blk = torch.full((N, 1, 1), 0.99**block_size, device=device, dtype=cdtype)
-        if q_var is not None:
-            q_blk = q_var.to(device=device, dtype=torch.float64).view(N, 1, 1)
-        else:
-            # Uncompensated phase jump E[|e^{j dphi} - 1|^2] ~= 2.0 per symbol
-            q_blk = torch.full((N, 1, 1), 2.0, device=device, dtype=torch.float64)
+        # Uncompensated phase jump E[|e^{j dphi} - 1|^2] ~= 2.0 per symbol
+        q_blk = torch.full((N, 1, 1), 2.0, device=device, dtype=torch.float64)
     Q_blk = q_blk.to(cdtype)
 
     # Pre-detect data symbols using Stage-1 prediction (Paper 2 Sec. IV p. 3730:
@@ -348,8 +381,8 @@ def kalman_beamspace_tracker(
     h_hat_T = stage1.h_pilot_mmse[:, :1].to(cdtype).unsqueeze(-1)  # [N, 1, 1]
     P_curr = (sig2 / (1.0 + sig2)).to(cdtype).view(N, 1, 1)
 
-    h_chunks: List[torch.Tensor] = []
-    syms_hat_list: List[torch.Tensor] = []
+    h_chunks = []
+    syms_hat_list = []
 
     for start in range(0, S_tot, block_size):
         end = min(start + block_size, S_tot)
@@ -376,7 +409,7 @@ def kalman_beamspace_tracker(
         D_blk = torch.stack(d_cols, dim=1).unsqueeze(-1)  # [N, b_len, 1]
         R_blk = torch.eye(b_len, device=device, dtype=cdtype).unsqueeze(0) * sig2.view(N, 1, 1)
 
-        # Call shared `kalman_step` from experiments/sb_kalman/sb_kalman.py!
+        # Call shared `kalman_step` from leo_channel_tracking.kalman.tracker
         h_hat_T, P_curr, _, _, _ = kalman_step(h_hat_T, P_curr, Y_blk, D_blk, A_use, Q_use, R_blk)
 
         # Hold block posterior estimate across the b_len symbols in the block

@@ -12,6 +12,14 @@ Research progression:
       `GA-Kalman`, `CB [7]`, and `ESPRIT [5]`.
 """
 
+from .doppler_compensation import (
+    Paper2PilotDopplerEstimate,
+    compensate_doppler,
+    estimate_doppler_paper2_from_pilots,
+    estimate_doppler_phase_ls,
+    reconstruct_doppler,
+    run_pilot_preamble_paper2,
+)
 from .kalman import BBKalmanTracker, SBKalmanTracker, kalman_step
 from .doppler_aided import (
     Paper2Config,
@@ -21,6 +29,12 @@ from .doppler_aided import (
 )
 
 __all__ = [
+    "Paper2PilotDopplerEstimate",
+    "compensate_doppler",
+    "estimate_doppler_paper2_from_pilots",
+    "estimate_doppler_phase_ls",
+    "reconstruct_doppler",
+    "run_pilot_preamble_paper2",
     "BBKalmanTracker",
     "SBKalmanTracker",
     "kalman_step",

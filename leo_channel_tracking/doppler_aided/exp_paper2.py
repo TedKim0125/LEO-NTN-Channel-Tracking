@@ -106,17 +106,20 @@ def run_reproduction(
     nmse_kf1 = np.zeros(n_snr)
     nmse_ga1 = np.zeros(n_snr)
     nmse_bb = {B: np.zeros(n_snr) for B in cfg.kalman_block_sizes}
-    nmse_kf_da = {B: np.zeros(n_snr) for B in (1, 2, 5)}  # Doppler-aided Kalman ablation
+    nmse_kf_da = {B: np.zeros(n_snr) for B in (1, 2, 3, 5)}  # Paper-2 Eqs. (6)-(12) compensated Kalman
 
     mae_pb = np.zeros(n_snr)
     mae_dd = np.zeros(n_snr)
     mae_em = np.zeros(n_snr)
     mae_cb = np.zeros(n_snr)
     mae_esp = np.zeros(n_snr)
+    mae_kf_da = {B: np.zeros(n_snr) for B in (1, 3, 5)}
 
     ser_perf = np.zeros(n_snr)
     ser_pb = np.zeros(n_snr)
     ser_kf1 = np.zeros(n_snr)
+    ser_kf_da1 = np.zeros(n_snr)
+    ser_kf_da3 = np.zeros(n_snr)
     ser_dd = np.zeros(n_snr)
     ser_em = np.zeros(n_snr)
 
@@ -198,13 +201,20 @@ def run_reproduction(
                     t_bb3_ms += (time.perf_counter() - t0) * 1e3 / batch_size
                 nmse_bb[B][s_idx] += compute_nmse(h_ref, res_b.h_hat_all) / num_batches
 
-            # Doppler-aided Kalman ablation (feeding Stage-1 nu_pb into A_sym)
+            # Paper 2 Eqs. (6)-(12) Doppler-Compensated SB/BB-Kalman (B=1,2,3,5)
+            res_da_map = {}
             for B in nmse_kf_da:
                 res_da = kalman_beamspace_tracker(
                     yf, xp, xd, st1, s2f, ch.xi_16qam, cfg.ofdm_symbol_duration_s,
                     block_size=B, mode="dd_kalman", doppler_aided_a=True,
                 )
+                res_da_map[B] = res_da
                 nmse_kf_da[B][s_idx] += compute_nmse(h_ref, res_da.h_hat_all) / num_batches
+                if B in mae_kf_da:
+                    mae_kf_da[B][s_idx] += (
+                        compute_doppler_mae(nu_ref, res_da.nu_hat_hz, cfg.ofdm_symbol_duration_s)
+                        / num_batches
+                    )
 
             if is_time_snr:
                 t_cnt += 1
@@ -230,23 +240,28 @@ def run_reproduction(
                 for it_idx, h_it in enumerate(res_em.h_iter_history):
                     em_conv[snr_db][it_idx] += compute_nmse(h_ref, h_it) / num_batches
 
-            # Downstream 16-QAM uncoded SER
+            # Downstream 16-QAM uncoded SER (strictly causal online symbols for P2-Comp. Kalman)
             yd = yf[:, cfg.num_pilots :]
             x_hat_perf = _hard_16qam(yd, h_ref[:, cfg.num_pilots :], s2f, ch.xi_16qam)
             x_hat_pb = _hard_16qam(yd, st1.h_pred_all[:, cfg.num_pilots :], s2f, ch.xi_16qam)
             x_hat_kf1 = _hard_16qam(yd, res_kf1.h_hat_all[:, cfg.num_pilots :], s2f, ch.xi_16qam)
+            x_hat_kf_da1 = res_da_map[1].syms_hat
+            x_hat_kf_da3 = res_da_map[3].syms_hat
             x_hat_dd = _hard_16qam(yd, res_dd.h_hat_all[:, cfg.num_pilots :], s2f, ch.xi_16qam)
             x_hat_em = _hard_16qam(yd, res_em.h_hat_all[:, cfg.num_pilots :], s2f, ch.xi_16qam)
             ser_perf[s_idx] += _symbol_error_rate(xd, x_hat_perf) / num_batches
             ser_pb[s_idx] += _symbol_error_rate(xd, x_hat_pb) / num_batches
             ser_kf1[s_idx] += _symbol_error_rate(xd, x_hat_kf1) / num_batches
+            ser_kf_da1[s_idx] += _symbol_error_rate(xd, x_hat_kf_da1) / num_batches
+            ser_kf_da3[s_idx] += _symbol_error_rate(xd, x_hat_kf_da3) / num_batches
             ser_dd[s_idx] += _symbol_error_rate(xd, x_hat_dd) / num_batches
             ser_em[s_idx] += _symbol_error_rate(xd, x_hat_em) / num_batches
 
         print(
             f"  SNR={snr_db:5.1f} dB | NMSE: KF1={nmse_kf1[s_idx]:.4f}, PB={nmse_pb[s_idx]:.4f}, "
-            f"DD={nmse_dd[s_idx]:.4f}, EM={nmse_em[s_idx]:.4f}, GA={nmse_ga1[s_idx]:.4f} | "
-            f"MAE(Hz): ESP={mae_esp[s_idx]:6.1f}, PB={mae_pb[s_idx]:5.1f}, CB={mae_cb[s_idx]:5.1f}, "
+            f"P2-KF(B=1/3/5)={nmse_kf_da[1][s_idx]:.4f}/{nmse_kf_da[3][s_idx]:.4f}/{nmse_kf_da[5][s_idx]:.4f}, "
+            f"DD={nmse_dd[s_idx]:.4f}, EM={nmse_em[s_idx]:.4f} | "
+            f"MAE(Hz): PB={mae_pb[s_idx]:5.1f}, P2-KF1={mae_kf_da[1][s_idx]:4.1f}, "
             f"DD={mae_dd[s_idx]:5.1f}, EM={mae_em[s_idx]:4.1f}"
         )
 
@@ -327,41 +342,44 @@ def run_reproduction(
     # =========================================================================
     fig2, axes = plt.subplots(1, 2, figsize=(13.6, 5.2), dpi=180)
 
-    # Panel (a): SB/BB-Kalman B>=1 comparison + Doppler-aided ablation vs Paper 2 EM
-    bb_styles = {
-        1: ("#555555", "--", "x", "SB-Kalman Uncomp. (B=1)"),
-        2: ("#d62728", ":", "v", "BB-Kalman Uncomp. (B=2)"),
-        3: ("#ff7f0e", ":", "^", "BB-Kalman Uncomp. (B=3)"),
-        5: ("#8c564b", ":", "p", "BB-Kalman Uncomp. (B=5)"),
-    }
-    for B in cfg.kalman_block_sizes:
-        c, ls, mk, lbl = bb_styles.get(B, ("#333333", ":", "o", f"BB-Kalman (B={B})"))
-        axes[0].semilogy(snr_arr, nmse_bb[B], linestyle=ls, marker=mk, color=c, lw=1.9, ms=5.5, label=lbl)
-    axes[0].semilogy(snr_arr, nmse_kf_da[1], color="#17becf", ls="-.", marker="d", lw=2.1, ms=5.5,
-                     label="Doppler-Aided SB-Kalman (B=1)")
-    axes[0].semilogy(snr_arr, nmse_kf_da[2], color="#9467bd", ls="-.", marker="o", lw=1.9, ms=5.2,
-                     label="Doppler-Aided BB-Kalman (B=2)")
-    axes[0].semilogy(snr_arr, nmse_dd, color="#1f77b4", ls="-", marker="o", lw=2.2, ms=5.5, label="Paper 2 DD-MMSE")
-    axes[0].semilogy(snr_arr, nmse_em, color="#000000", ls="-", marker="s", lw=2.4, ms=5.8, label="Paper 2 EM")
-    axes[0].set_title("(a) BB-Kalman Interface Check (B=1 vs. B>1) & Doppler-Aided Ablation")
+    # Panel (a): Uncompensated vs. Paper-2 Eqs. (6)-(12) Compensated SB/BB-Kalman vs. Paper 2 DD/EM
+    axes[0].semilogy(snr_arr, nmse_bb[1], color="#666666", ls="--", marker="x", lw=1.8, ms=5.5,
+                     label="Uncomp. SB-Kalman (B=1)")
+    axes[0].semilogy(snr_arr, nmse_bb[2], color="#d62728", ls=":", marker="v", lw=1.8, ms=5.5,
+                     label="Uncomp. BB-Kalman (B=2)")
+    axes[0].semilogy(snr_arr, nmse_pb, color="#c00000", ls="-.", marker="^", lw=1.9, ms=5.2,
+                     label="Paper 2 PB-MMSE (Eqs. 6-12)")
+    axes[0].semilogy(snr_arr, nmse_kf_da[1], color="#17becf", ls="-", marker="d", lw=2.2, ms=5.5,
+                     label="P2-Comp. SB-Kalman (B=1)")
+    axes[0].semilogy(snr_arr, nmse_kf_da[2], color="#9467bd", ls="--", marker="o", lw=2.0, ms=5.0,
+                     label="P2-Comp. BB-Kalman (B=2)")
+    axes[0].semilogy(snr_arr, nmse_kf_da[3], color="#2ca02c", ls="-.", marker="^", lw=2.1, ms=5.2,
+                     label="P2-Comp. BB-Kalman (B=3)")
+    axes[0].semilogy(snr_arr, nmse_kf_da[5], color="#ff7f0e", ls=":", marker="p", lw=2.1, ms=5.5,
+                     label="P2-Comp. BB-Kalman (B=5)")
+    axes[0].semilogy(snr_arr, nmse_dd, color="#1f77b4", ls="-", marker="o", lw=2.0, ms=5.2, label="Paper 2 DD-MMSE")
+    axes[0].semilogy(snr_arr, nmse_em, color="#000000", ls="-", marker="s", lw=2.4, ms=5.6, label="Paper 2 EM")
+    axes[0].set_title("(a) Paper-2 Eqs. (6)-(12) Doppler-Compensated SB/BB-Kalman (B>=1)")
     axes[0].set_xlabel("SNR (dB)")
     axes[0].set_ylabel("Channel NMSE")
     axes[0].set_ylim(1e-4, 1.5)
     axes[0].grid(True, which="both", linestyle="--", alpha=0.45)
-    axes[0].legend(fontsize=7.6, loc="lower left")
+    axes[0].legend(fontsize=7.3, loc="lower left", ncol=1)
 
     # Panel (b): Downstream 16-QAM Uncoded SER vs. SNR + Runtime box
     axes[1].semilogy(snr_arr, np.clip(ser_perf, 1e-6, 1.0), "k-.", marker="o", lw=2.2, ms=5.5, label="Perfect CSI (16-QAM)")
-    axes[1].semilogy(snr_arr, np.clip(ser_kf1, 1e-6, 1.0), color="#555555", ls="--", marker="x", lw=2.0, ms=6.0, label="Kalman [4] (B=1)")
-    axes[1].semilogy(snr_arr, np.clip(ser_pb, 1e-6, 1.0), color="#c00000", ls="-.", marker="^", lw=2.0, ms=5.8, label="PB-MMSE (Stage 1)")
-    axes[1].semilogy(snr_arr, np.clip(ser_dd, 1e-6, 1.0), color="#1f77b4", ls="-", marker="o", lw=2.2, ms=5.8, label="DD-MMSE (Alg. 1)")
-    axes[1].semilogy(snr_arr, np.clip(ser_em, 1e-6, 1.0), color="#000000", ls="-", marker="s", lw=2.4, ms=6.0, label="EM (Alg. 2)")
+    axes[1].semilogy(snr_arr, np.clip(ser_kf1, 1e-6, 1.0), color="#666666", ls="--", marker="x", lw=1.9, ms=5.8, label="Uncomp. Kalman [4] (B=1)")
+    axes[1].semilogy(snr_arr, np.clip(ser_pb, 1e-6, 1.0), color="#c00000", ls="-.", marker="^", lw=1.9, ms=5.5, label="PB-MMSE (Stage 1)")
+    axes[1].semilogy(snr_arr, np.clip(ser_kf_da1, 1e-6, 1.0), color="#17becf", ls="-", marker="d", lw=2.1, ms=5.4, label="P2-Comp. SB-Kalman (B=1)")
+    axes[1].semilogy(snr_arr, np.clip(ser_kf_da3, 1e-6, 1.0), color="#2ca02c", ls="--", marker="^", lw=2.0, ms=5.2, label="P2-Comp. BB-Kalman (B=3)")
+    axes[1].semilogy(snr_arr, np.clip(ser_dd, 1e-6, 1.0), color="#1f77b4", ls="-", marker="o", lw=2.1, ms=5.4, label="DD-MMSE (Alg. 1)")
+    axes[1].semilogy(snr_arr, np.clip(ser_em, 1e-6, 1.0), color="#000000", ls="-", marker="s", lw=2.4, ms=5.8, label="EM (Alg. 2)")
     axes[1].set_title("(b) Downstream 16-QAM Uncoded Symbol Error Rate (SER)")
     axes[1].set_xlabel("SNR (dB)")
     axes[1].set_ylabel("Uncoded 16-QAM SER")
     axes[1].set_ylim(1e-5, 1.0)
     axes[1].grid(True, which="both", linestyle="--", alpha=0.45)
-    axes[1].legend(fontsize=8.3, loc="lower left")
+    axes[1].legend(fontsize=7.7, loc="lower left")
     axes[1].text(
         0.97, 0.96,
         f"Runtime / 10-UT frame ({device}):\n"
@@ -374,7 +392,7 @@ def run_reproduction(
     )
 
     fig2.suptitle(
-        "Paper 2 Extended Analysis: BB-Kalman (B>=1) Interface, Doppler-Aided Ablation & 16-QAM SER",
+        "Paper 2 Extended Analysis: Eqs. (6)-(12) Compensated SB/BB-Kalman (B>=1) & 16-QAM SER",
         fontsize=11.6, fontweight="bold", y=0.985,
     )
     plt.tight_layout(rect=[0.0, 0.0, 1.0, 0.94])
@@ -385,26 +403,32 @@ def run_reproduction(
     # Save CSV, Markdown Summary & NPZ
     # =========================================================================
     csv_lines = [
-        "snr_db,nmse_kalman_b1,nmse_pb_mmse,nmse_dd_mmse,nmse_em,nmse_ga_kalman,nmse_bb_b2,nmse_bb_b3,"
-        "mae_esprit_hz,mae_pb_hz,mae_cb_hz,mae_dd_hz,mae_em_hz,ser_perf,ser_kf1,ser_pb,ser_dd,ser_em"
+        "snr_db,nmse_kalman_b1,nmse_pb_mmse,nmse_p2_kf_b1,nmse_p2_kf_b3,nmse_p2_kf_b5,"
+        "nmse_dd_mmse,nmse_em,nmse_ga_kalman,nmse_bb_b2,"
+        "mae_esprit_hz,mae_pb_hz,mae_cb_hz,mae_p2_kf_b1_hz,mae_dd_hz,mae_em_hz,"
+        "ser_perf,ser_kf1,ser_pb,ser_p2_kf_b1,ser_p2_kf_b3,ser_dd,ser_em"
     ]
     md_lines = [
         f"# Paper 2 Reproduction Summary (`{cfg.channel_backend}`, {total_links} UT links/SNR, {device})\n",
-        "| SNR (dB) | Kalman B=1 | PB-MMSE | DD-MMSE | **EM (10 it)** | GA-Kalman | BB B=2 | ESPRIT (Hz) | PB (Hz) | CB (Hz) | DD (Hz) | **EM (Hz)** | EM SER |",
+        "| SNR (dB) | Uncomp. KF B=1 | PB-MMSE | **P2-Comp. SB B=1** | **P2-Comp. BB B=3** | **P2-Comp. BB B=5** | DD-MMSE | **EM (10 it)** | PB (Hz) | P2-KF1 (Hz) | EM (Hz) | P2-KF1 SER | EM SER |",
         "|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
     ]
     for i, s_db in enumerate(snr_list):
         csv_lines.append(
-            f"{s_db:.1f},{nmse_kf1[i]:.6f},{nmse_pb[i]:.6f},{nmse_dd[i]:.6f},{nmse_em[i]:.6f},"
-            f"{nmse_ga1[i]:.6f},{nmse_bb[2][i]:.6f},{nmse_bb[3][i]:.6f},"
-            f"{mae_esp[i]:.2f},{mae_pb[i]:.2f},{mae_cb[i]:.2f},{mae_dd[i]:.2f},{mae_em[i]:.2f},"
-            f"{ser_perf[i]:.6f},{ser_kf1[i]:.6f},{ser_pb[i]:.6f},{ser_dd[i]:.6f},{ser_em[i]:.6f}"
+            f"{s_db:.1f},{nmse_kf1[i]:.6f},{nmse_pb[i]:.6f},"
+            f"{nmse_kf_da[1][i]:.6f},{nmse_kf_da[3][i]:.6f},{nmse_kf_da[5][i]:.6f},"
+            f"{nmse_dd[i]:.6f},{nmse_em[i]:.6f},{nmse_ga1[i]:.6f},{nmse_bb[2][i]:.6f},"
+            f"{mae_esp[i]:.2f},{mae_pb[i]:.2f},{mae_cb[i]:.2f},{mae_kf_da[1][i]:.2f},"
+            f"{mae_dd[i]:.2f},{mae_em[i]:.2f},"
+            f"{ser_perf[i]:.6f},{ser_kf1[i]:.6f},{ser_pb[i]:.6f},"
+            f"{ser_kf_da1[i]:.6f},{ser_kf_da3[i]:.6f},{ser_dd[i]:.6f},{ser_em[i]:.6f}"
         )
         md_lines.append(
-            f"| {s_db:4.1f} | {nmse_kf1[i]:.4f} | {nmse_pb[i]:.4f} | {nmse_dd[i]:.4f} | "
-            f"**{nmse_em[i]:.4f}** | {nmse_ga1[i]:.4f} | {nmse_bb[2][i]:.4f} | "
-            f"{mae_esp[i]:.1f} | {mae_pb[i]:.1f} | {mae_cb[i]:.1f} | {mae_dd[i]:.1f} | "
-            f"**{mae_em[i]:.1f}** | {ser_em[i]:.2e} |"
+            f"| {s_db:4.1f} | {nmse_kf1[i]:.4f} | {nmse_pb[i]:.4f} | "
+            f"**{nmse_kf_da[1][i]:.4f}** | **{nmse_kf_da[3][i]:.4f}** | **{nmse_kf_da[5][i]:.4f}** | "
+            f"{nmse_dd[i]:.4f} | **{nmse_em[i]:.4f}** | "
+            f"{mae_pb[i]:.1f} | {mae_kf_da[1][i]:.1f} | **{mae_em[i]:.1f}** | "
+            f"{ser_kf_da1[i]:.2e} | {ser_em[i]:.2e} |"
         )
     (out_dir / "paper2_results_summary.csv").write_text("\n".join(csv_lines) + "\n", encoding="utf-8")
     (out_dir / "paper2_results_summary.md").write_text("\n".join(md_lines) + "\n", encoding="utf-8")
@@ -425,6 +449,8 @@ def run_reproduction(
         "ser_perfect": ser_perf,
         "ser_kalman_b1": ser_kf1,
         "ser_pb_mmse": ser_pb,
+        "ser_p2_kf_b1": ser_kf_da1,
+        "ser_p2_kf_b3": ser_kf_da3,
         "ser_dd_mmse": ser_dd,
         "ser_em": ser_em,
         "runtime_ms_dd": np.array(t_dd_ms),
@@ -438,6 +464,8 @@ def run_reproduction(
         out_dict[f"nmse_bb_B{B}"] = arr
     for B, arr in nmse_kf_da.items():
         out_dict[f"nmse_kf_da_B{B}"] = arr
+    for B, arr in mae_kf_da.items():
+        out_dict[f"mae_kf_da_B{B}"] = arr
     return out_dict
 
 
