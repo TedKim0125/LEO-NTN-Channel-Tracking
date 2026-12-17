@@ -355,16 +355,16 @@ def run_doppler_compensation_experiment(
     axes[2].legend(fontsize=7.4, loc="upper left")
 
     fig.suptitle(
-        "Phase-Time Linear-Regression Doppler Prediction & Channel Compensation Analysis "
-        "(OpenNTN NTN-CDL-C, 16x16 UPA, K=10)",
-        fontsize=11.8, fontweight="bold", y=0.985,
+        "Uplink Phase-Time Linear-Regression Doppler Prediction & Channel Compensation "
+        "(OpenNTN NTN-CDL-C Uplink, 16x16 UPA, K=10)",
+        fontsize=11.6, fontweight="bold", y=0.985,
     )
     plt.tight_layout(rect=[0.0, 0.0, 1.0, 0.94])
     fig.savefig(out_dir / "exp_doppler_comp_fig1_regression_and_channel.png", dpi=180)
     plt.close(fig)
 
     # =========================================================================
-    # Figure 2 (1x2): Doppler Prediction Accuracy vs. SNR | Channel Compensation Gain vs. SNR
+    # Figure 2 (1x2): Uplink Doppler Prediction Accuracy vs. SNR | Channel Compensation Gain vs. SNR
     # =========================================================================
     snr_arr = np.asarray(snr_list)
     fig2, axes2 = plt.subplots(1, 2, figsize=(13.8, 5.2), dpi=180)
@@ -384,7 +384,7 @@ def run_doppler_compensation_experiment(
                       label="LS-Comp. BB-Kalman ($B=3$) MAE")
     axes2[0].semilogy(snr_arr, mae_em, color="#e31a8c", ls="-", marker="s", lw=2.3, ms=5.6,
                       label="Soft-Decision EM + Legendre MAE")
-    axes2[0].set_title("(a) Linear-Regression Doppler Prediction Accuracy vs. SNR")
+    axes2[0].set_title("(a) Uplink Linear-Regression Doppler Prediction Accuracy vs. SNR")
     axes2[0].set_xlabel("SNR (dB)")
     axes2[0].set_ylabel("Doppler Estimation Error (Hz)")
     axes2[0].set_ylim(1.0, 500.0)
@@ -408,7 +408,7 @@ def run_doppler_compensation_experiment(
                       label="LS-Comp. BB-Kalman ($B=5$)")
     axes2[1].semilogy(snr_arr, nmse_em, color="#e31a8c", ls="-", marker="s", lw=2.3, ms=5.6,
                       label="Soft-Decision EM + Legendre")
-    axes2[1].set_title("(b) Channel NMSE Before vs. After Doppler Compensation")
+    axes2[1].set_title("(b) Uplink Channel NMSE Before vs. After Doppler Compensation")
     axes2[1].set_xlabel("SNR (dB)")
     axes2[1].set_ylabel("Channel NMSE")
     axes2[1].set_ylim(1e-4, 1.5)
@@ -416,23 +416,23 @@ def run_doppler_compensation_experiment(
     axes2[1].legend(fontsize=7.4, loc="lower left")
 
     fig2.suptitle(
-        f"Statistical Evaluation of Linear-Regression Doppler Prediction & Compensation "
+        f"Uplink Statistical Evaluation of Linear-Regression Doppler Prediction & Compensation "
         f"({total_links} Random UT Links / SNR)",
-        fontsize=11.8, fontweight="bold", y=0.985,
+        fontsize=11.6, fontweight="bold", y=0.985,
     )
     plt.tight_layout(rect=[0.0, 0.0, 1.0, 0.94])
     fig2.savefig(out_dir / "exp_doppler_comp_fig2_snr_metrics.png", dpi=180)
     plt.close(fig2)
 
     # =========================================================================
-    # Save Quantitative Summary & Big-O Complexity Comparison Table
+    # Save Quantitative Summary & Pure Uplink Big-O Complexity Comparison Table
     # =========================================================================
     csv_lines = [
         "snr_db,mae_ls_hz,rmse_ls_hz,crlb_ls_hz,mae_comp_sb_hz,mae_comp_bb3_hz,mae_dd_hz,mae_em_hz,"
         "nmse_uncomp_sb,nmse_uncomp_bb2,nmse_ls_pred,nmse_comp_sb,nmse_comp_bb3,nmse_comp_bb5,nmse_dd,nmse_em"
     ]
     md_lines = [
-        f"# Linear-Regression Doppler Prediction & Channel Compensation Summary ({total_links} UT links/SNR, {device})\n",
+        f"# Uplink Linear-Regression Doppler Prediction & Channel Compensation Summary ({total_links} UT links/SNR, {device})\n",
         "| SNR (dB) | LS MAE (Hz) | LS RMSE (Hz) | CRLB (Hz) | Comp-SB MAE (Hz) | EM MAE (Hz) | Uncomp. SB | Uncomp. BB ($B=2$) | LS Pred | **Comp. SB ($B=1$)** | **Comp. BB ($B=3$)** | **Comp. BB ($B=5$)** | DD-MMSE | EM |",
         "|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
     ]
@@ -453,32 +453,25 @@ def run_doppler_compensation_experiment(
     (out_dir / "doppler_comp_summary.csv").write_text("\n".join(csv_lines) + "\n", encoding="utf-8")
     (out_dir / "doppler_comp_summary.md").write_text("\n".join(md_lines) + "\n", encoding="utf-8")
 
-    # Complexity Table (Big-O notation + measured runtime)
+    # Pure Uplink Complexity Table (Big-O notation + measured runtime)
     comp_md = [
-        f"# Computational Complexity Comparison of LEO Channel Tracking & Doppler Estimation Methods ({device})\n",
-        "Symbols: $M$ = satellite UPA antennas, $K$ = simultaneous UTs, $S$ = pilot symbols, "
-        "$\\acute{S}$ = total OFDM symbols ($S_d = \\acute{S}-S$ data), $B$ = Kalman block size, "
-        "$N_\\xi$ = constellation size, $I_{\\mathrm{EM}}$ = EM iterations, $N_{\\mathrm{FFT}}$ = coarse FFT size; "
-        "in full-array downlink tracking: $N_t$ = Tx antennas, $N_r$ = Rx antennas, $F$ = data frame length.\n",
-        "## 1. Beamspace Uplink mMIMO Methods ($M=256, K=10, S=15, \\acute{S}=90, N_\\xi=16$)\n",
-        "| Methodology | Online Time Complexity (Big-$\\mathcal{O}$) | Per-UT Baseband Complexity (after $\\mathbf{A}^\\dagger$) | Updates / Iters per UT | State Memory / UT | Measured Runtime / Frame |",
+        f"# Uplink mMIMO-OFDM Computational Complexity Comparison ({device})\n",
+        "Uplink System Model: $M = 16\\times 16 = 256$ satellite Rx UPA antennas, $K = 10$ concurrent single-antenna UTs, "
+        "$S = 15$ Zadoff-Chu pilots, $\\acute{S} = 90$ OFDM symbols ($S_d = \\acute{S}-S = 75$ data symbols), "
+        "$B$ = Kalman block size, $N_\\xi = 16$ (16-QAM), $I_{\\mathrm{EM}} = 10$ EM iterations, $N_{\\mathrm{FFT}} = 2048$ coarse FFT size.\n",
+        "Offline spatial decoupling pseudo-inverse $\\mathbf{A}^\\dagger = (\\mathbf{A}^H\\mathbf{A})^{-1}\\mathbf{A}^H$ is computed once per beam geometry at cost $\\mathcal{O}(K^2 M + K^3)$.\n",
+        "| Methodology (Uplink Beamspace Receiver) | Online Total Time Complexity (Big-$\\mathcal{O}$) | Per-UT Baseband Complexity (after $\\mathbf{A}^\\dagger$) | Updates / Iters per UT | State Memory / UT | Measured Runtime / 10-UT Frame |",
         "|---|---|---|---|---|---:|",
-        f"| PB-MMSE + Phase-Time LS (Pilot-Only) | $\\mathcal{{O}}(K\\acute{{S}}M + K N_{{\\mathrm{{FFT}}}}\\log N_{{\\mathrm{{FFT}}}})$ | $\\mathcal{{O}}(\\acute{{S}} + N_{{\\mathrm{{FFT}}}}\\log N_{{\\mathrm{{FFT}}}})$ | 1 pass | $\\mathcal{{O}}(\\acute{{S}})$ | {timings['ls']:.2f} ms |",
+        f"| PB-MMSE + Phase-Time LS (Pilot-Only) | $\\mathcal{{O}}(K\\acute{{S}}M + K N_{{\\mathrm{{FFT}}}}\\log N_{{\\mathrm{{FFT}}}})$ | $\\mathcal{{O}}(\\acute{{S}} + N_{{\\mathrm{{FFT}}}}\\log N_{{\\mathrm{{FFT}}}})$ | 1 open-loop pass | $\\mathcal{{O}}(\\acute{{S}})$ | {timings['ls']:.2f} ms |",
         f"| Uncomp. SB-Kalman ($B=1$) | $\\mathcal{{O}}(K\\acute{{S}}(M + N_\\xi))$ | $\\mathcal{{O}}(\\acute{{S}} N_\\xi)$ | $\\acute{{S}} = 90$ updates | $\\mathcal{{O}}(1)$ | {timings['uncomp_sb']:.2f} ms |",
         f"| LS-Comp. SB-Kalman ($B=1$) | $\\mathcal{{O}}(K\\acute{{S}}M + K(S_d N_\\xi + N_{{\\mathrm{{FFT}}}}\\log N_{{\\mathrm{{FFT}}}}))$ | $\\mathcal{{O}}(S_d N_\\xi + N_{{\\mathrm{{FFT}}}}\\log N_{{\\mathrm{{FFT}}}})$ | $S_d = 75$ updates | $\\mathcal{{O}}(1)$ | {timings['comp_sb']:.2f} ms |",
         f"| LS-Comp. BB-Kalman ($B=3$) | $\\mathcal{{O}}(K\\acute{{S}}M + K(S_d(N_\\xi + B^2) + N_{{\\mathrm{{FFT}}}}\\log N_{{\\mathrm{{FFT}}}}))$ | $\\mathcal{{O}}(S_d(N_\\xi + B^2) + N_{{\\mathrm{{FFT}}}}\\log N_{{\\mathrm{{FFT}}}})$ | $\\lceil S_d/B\\rceil = 25$ updates | $\\mathcal{{O}}(B^2)$ | {timings['comp_bb3']:.2f} ms |",
         f"| LS-Comp. BB-Kalman ($B=5$) | $\\mathcal{{O}}(K\\acute{{S}}M + K(S_d(N_\\xi + B^2) + N_{{\\mathrm{{FFT}}}}\\log N_{{\\mathrm{{FFT}}}}))$ | $\\mathcal{{O}}(S_d(N_\\xi + B^2) + N_{{\\mathrm{{FFT}}}}\\log N_{{\\mathrm{{FFT}}}})$ | $\\lceil S_d/B\\rceil = 15$ updates | $\\mathcal{{O}}(B^2)$ | {timings['comp_bb5']:.2f} ms |",
-        f"| DD-MMSE + Legendre Regularization | $\\mathcal{{O}}(K\\acute{{S}}(K + M + N_\\xi) + K N_{{\\mathrm{{FFT}}}}\\log N_{{\\mathrm{{FFT}}}})$ | $\\mathcal{{O}}(\\acute{{S}} N_\\xi + N_{{\\mathrm{{FFT}}}}\\log N_{{\\mathrm{{FFT}}}})$ | 1 pass | $\\mathcal{{O}}(\\acute{{S}})$ | {timings['dd']:.2f} ms |",
+        f"| DD-MMSE + Legendre Regularization | $\\mathcal{{O}}(K\\acute{{S}}(K + M + N_\\xi) + K N_{{\\mathrm{{FFT}}}}\\log N_{{\\mathrm{{FFT}}}})$ | $\\mathcal{{O}}(\\acute{{S}} N_\\xi + N_{{\\mathrm{{FFT}}}}\\log N_{{\\mathrm{{FFT}}}})$ | 1 batch pass | $\\mathcal{{O}}(\\acute{{S}})$ | {timings['dd']:.2f} ms |",
         f"| Soft-Decision EM + Legendre ($I_{{\\mathrm{{EM}}}}$ iters) | $\\mathcal{{O}}(K\\acute{{S}}M + I_{{\\mathrm{{EM}}}} K(\\acute{{S}}N_\\xi + N_{{\\mathrm{{FFT}}}}\\log N_{{\\mathrm{{FFT}}}}))$ | $\\mathcal{{O}}(I_{{\\mathrm{{EM}}}}(\\acute{{S}}N_\\xi + N_{{\\mathrm{{FFT}}}}\\log N_{{\\mathrm{{FFT}}}}))$ | $I_{{\\mathrm{{EM}}}} = 10$ iters | $\\mathcal{{O}}(\\acute{{S}}N_\\xi)$ | {timings['em1']:.2f} ms/iter ({timings['em1']*10:.2f} ms total) |",
         "| Correlation-Based (CB, Doppler-Only) | $\\mathcal{O}(K(S^2 + N_{\\mathrm{FFT}}\\log N_{\\mathrm{FFT}}))$ | $\\mathcal{O}(S^2 + N_{\\mathrm{FFT}}\\log N_{\\mathrm{FFT}})$ | 1 pass | $\\mathcal{O}(S)$ | < 0.2 ms |",
         "| Subspace ESPRIT (Doppler-Only) | $\\mathcal{O}(K S^3)$ | $\\mathcal{O}(S^3)$ | 1 SVD/eig | $\\mathcal{O}(S^2)$ | ~ 0.6 ms |",
-        "",
-        "## 2. Full-Array Downlink mMIMO / MIMO Tracking Methods ($N_t$ Satellite Tx Antennas, Frame Length $F$)\n",
-        "| Methodology | Time Complexity per Frame (Big-$\\mathcal{O}$) | Covariance Updates / Frame | State Memory / Link |",
-        "|---|---|---|---|",
-        "| LS-Comp. SB-Kalman ($B=1$) | $\\mathcal{O}(F N_t^2 + F N_r N_t + N_{\\mathrm{FFT}}\\log N_{\\mathrm{FFT}})$ | $F$ | $\\mathcal{O}(N_t^2)$ |",
-        "| LS-Comp. BB-Kalman ($B>1$) | $\\mathcal{O}\\!\\left(\\frac{F}{B}(N_t^2 + N_t B^2 + B^3) + F N_r N_t + N_{\\mathrm{FFT}}\\log N_{\\mathrm{FFT}}\\right)$ | $\\lceil F/B \\rceil$ ($B\\times$ fewer) | $\\mathcal{O}(N_t^2 + B^2)$ |",
-        "| Perfect CSI (MMSE Equalizer Bound) | $\\mathcal{O}(F N_r N_t^2)$ (MIMO) / $\\mathcal{O}(F N_t)$ (MISO) | 0 | $\\mathcal{O}(1)$ |",
+        "| Perfect CSI (MMSE Equalizer Bound) | $\\mathcal{O}(K\\acute{S}M + K S_d N_\\xi)$ | $\\mathcal{O}(S_d N_\\xi)$ | 0 tracking | $\\mathcal{O}(1)$ | < 0.2 ms |",
     ]
     (out_dir / "complexity_comparison.md").write_text("\n".join(comp_md) + "\n", encoding="utf-8")
 

@@ -331,9 +331,9 @@ def run_reproduction(
     ax_c.legend(fontsize=8.1, loc="lower left")
 
     fig.suptitle(
-        f"Data-Aided Channel & Doppler Estimation on OpenNTN ({cfg.channel_backend}) + Sionna 2 — "
+        f"Uplink Data-Aided Channel & Doppler Estimation on OpenNTN ({cfg.channel_backend}) + Sionna 2 — "
         f"Uncompensated LEO Doppler (2 GHz, 600 km, 16x16 UPA, K=10)",
-        fontsize=11.6, fontweight="bold", y=0.985,
+        fontsize=11.4, fontweight="bold", y=0.985,
     )
     fig.savefig(out_dir / "paper2_fig1_reproduction.png", dpi=180, bbox_inches="tight")
     plt.close(fig)
@@ -363,7 +363,7 @@ def run_reproduction(
                      label="DD-MMSE + Legendre")
     axes[0].semilogy(snr_arr, nmse_em, color="#e31a8c", ls="-", marker="s", lw=2.4, ms=5.6,
                      label="Soft-Decision EM + Legendre")
-    axes[0].set_title("(a) Phase-Time LS Doppler-Compensated SB/BB-Kalman (B>=1)")
+    axes[0].set_title("(a) Uplink Phase-Time LS Doppler-Compensated SB/BB-Kalman (B>=1)")
     axes[0].set_xlabel("SNR (dB)")
     axes[0].set_ylabel("Channel NMSE")
     axes[0].set_ylim(1e-4, 1.5)
@@ -385,7 +385,7 @@ def run_reproduction(
                      label="DD-MMSE + Legendre")
     axes[1].semilogy(snr_arr, np.clip(ser_em, 1e-6, 1.0), color="#e31a8c", ls="-", marker="s", lw=2.4, ms=5.8,
                      label="Soft-Decision EM + Legendre")
-    axes[1].set_title("(b) Downstream 16-QAM Uncoded Symbol Error Rate (SER)")
+    axes[1].set_title("(b) Uplink 16-QAM Uncoded Symbol Error Rate (SER)")
     axes[1].set_xlabel("SNR (dB)")
     axes[1].set_ylabel("Uncoded 16-QAM SER")
     axes[1].set_ylim(1e-5, 1.0)
@@ -403,8 +403,8 @@ def run_reproduction(
     )
 
     fig2.suptitle(
-        "Doppler-Compensated SB/BB-Kalman (B>=1) vs. Data-Aided Estimators & 16-QAM SER",
-        fontsize=11.6, fontweight="bold", y=0.985,
+        "Uplink Doppler-Compensated SB/BB-Kalman (B>=1) vs. Data-Aided Estimators & 16-QAM SER",
+        fontsize=11.4, fontweight="bold", y=0.985,
     )
     plt.tight_layout(rect=[0.0, 0.0, 1.0, 0.94])
     fig2.savefig(out_dir / "paper2_fig2_bb_kalman_and_ser.png", dpi=180)
