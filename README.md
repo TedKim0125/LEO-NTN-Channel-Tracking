@@ -19,6 +19,14 @@ LEO-NTN-Channel-Tracking/
 │   ├── doppler_compensation.py   # Shared PB-MMSE + Phase-Time LS Doppler estimation & compensation
 │   ├── kalman/                   # Unified Uplink SB/BB-Kalman tracking suite (Exp. 1-5)
 │   └── doppler_aided/            # Uplink Doppler regression/comp. + DD-MMSE / Soft-EM / Kalman
+├── docs/                         # Bilingual methodology review, reports & interactive HTML diagrams
+│   ├── complete_reproduction_and_methodology_review.md
+│   ├── doppler_compensation_and_complexity_report.md
+│   ├── uplink_unified_experiments_report.md
+│   ├── uplink_timeline_flowchart.html
+│   ├── elevation_zenith_laplace_diagram.html
+│   ├── cluster_ray_diagram.html
+│   └── figures/                  # Log-Y & Linear-Y figures embedded in docs/*.md
 ├── tests/                        # Unified unit & integration tests (11 tests)
 ├── pyproject.toml
 ├── LICENSE / LICENSE-APACHE      # OpenNTN & Sionna upstream licenses
@@ -28,7 +36,7 @@ LEO-NTN-Channel-Tracking/
 ## Quick Start (Local PC / NVIDIA RTX GPU)
 
 ```bash
-# 1. Clone repository
+# 1. Clone (or pull latest) repository
 git clone https://github.com/TedKim0125/LEO-NTN-Channel-Tracking.git
 cd LEO-NTN-Channel-Tracking
 
@@ -40,12 +48,27 @@ pip install --no-deps -e .
 # 3. Verify installation (11/11 tests)
 pytest -v
 
-# 4. Run experiments (outputs saved to results/{kalman,doppler_comp,paper2}/)
+# 4. Run experiments (Markdown/CSV reports + PNG figures saved to results/{kalman,doppler_comp,paper2}/)
 python -m leo_channel_tracking.run_project --stage doppler_comp --mode quick --device auto
 python -m leo_channel_tracking.run_project --stage paper2 --mode full --device auto
 python -m leo_channel_tracking.run_project --stage bb_kalman --mode full --device auto
 python -m leo_channel_tracking.run_project --stage all --mode full --device auto
+
+# 5. Regenerate Linear-Y companion figures directly from saved NPZ (without re-running simulation)
+python -m leo_channel_tracking.doppler_aided.exp_paper2 --mode quick --plot-linear-only
 ```
+
+## Output Reports & Interactive Visualizations
+
+- **Curated Reports & Interactive Diagrams (`docs/`)**:
+  - `docs/complete_reproduction_and_methodology_review.md`: Full bilingual (Chinese & English) methodology review, timeline Mermaid flowchart, mathematical derivations, and comparative evaluation.
+  - `docs/doppler_compensation_and_complexity_report.md`: Phase-Time LS Doppler regression/compensation, Big-O complexity comparison, and log-Y / linear-Y evaluations.
+  - `docs/uplink_unified_experiments_report.md`: Unified Uplink mMIMO-OFDM `SB-Kalman` / `BB-Kalman` (`Exp. 1–5`) evaluation report.
+  - `docs/*.html`: Open directly in any web browser for interactive timeline swimlanes and 3GPP TR 38.811 geometry / multipath visualizations.
+- **Auto-Generated Simulation Reports (`results/`, created on local run)**:
+  - `results/doppler_comp/`: `doppler_comp_summary.md`, `complexity_comparison.md`, `doppler_comp_summary.csv`, `exp_doppler_comp_fig1_*.png`, `exp_doppler_comp_fig2_*.png`.
+  - `results/paper2/`: `paper2_results_summary.md`, `paper2_results_summary.csv`, log-Y (`paper2_fig1_reproduction.png`, `paper2_fig2_bb_kalman_and_ser.png`) and linear-Y (`*_linear.png`) figures, `environment.json`, `*.npz`.
+  - `results/kalman/`: `exp3_statistics.md`, `exp5_statistics.md`, `exp5_statistics.csv`, `exp1`–`exp5` figures, `environment.json`, `*.npz`.
 
 ## Acknowledgements & License
 

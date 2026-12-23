@@ -477,7 +477,239 @@ def run_reproduction(
         out_dict[f"nmse_kf_da_B{B}"] = arr
     for B, arr in mae_kf_da.items():
         out_dict[f"mae_kf_da_B{B}"] = arr
+    plot_paper2_linear_figures(out_dict, out_dir, cfg.channel_backend, device)
     return out_dict
+
+
+def plot_paper2_linear_figures(
+    res: Dict[str, np.ndarray],
+    out_dir: Path,
+    channel_backend: str = "openntn_cdl",
+    device: str = "cpu",
+) -> None:
+    """Render companion linear-Y-axis figures from identical data without altering log-Y plots."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    snr_arr = np.asarray(res["snr_db"], dtype=float)
+    iters = np.asarray(res["em_iters"], dtype=int)
+
+    nmse_kf1 = np.asarray(res["nmse_kalman_b1"], dtype=float)
+    nmse_pb = np.asarray(res["nmse_pb_mmse"], dtype=float)
+    nmse_dd = np.asarray(res["nmse_dd_mmse"], dtype=float)
+    nmse_em = np.asarray(res["nmse_em"], dtype=float)
+    nmse_ga1 = np.asarray(res["nmse_ga_kalman"], dtype=float)
+
+    mae_esp = np.asarray(res["mae_esprit_hz"], dtype=float)
+    mae_pb = np.asarray(res["mae_pb_hz"], dtype=float)
+    mae_cb = np.asarray(res["mae_cb_hz"], dtype=float)
+    mae_dd = np.asarray(res["mae_dd_hz"], dtype=float)
+    mae_em = np.asarray(res["mae_em_hz"], dtype=float)
+
+    nmse_bb1 = np.asarray(res["nmse_bb_B1"], dtype=float)
+    nmse_bb2 = np.asarray(res["nmse_bb_B2"], dtype=float)
+    nmse_kf_da1 = np.asarray(res["nmse_kf_da_B1"], dtype=float)
+    nmse_kf_da2 = np.asarray(res["nmse_kf_da_B2"], dtype=float)
+    nmse_kf_da3 = np.asarray(res["nmse_kf_da_B3"], dtype=float)
+    nmse_kf_da5 = np.asarray(res["nmse_kf_da_B5"], dtype=float)
+
+    ser_perf = np.asarray(res["ser_perfect"], dtype=float)
+    ser_kf1 = np.asarray(res["ser_kalman_b1"], dtype=float)
+    ser_pb = np.asarray(res["ser_pb_mmse"], dtype=float)
+    ser_kf_da1 = np.asarray(res["ser_p2_kf_b1"], dtype=float)
+    ser_kf_da3 = np.asarray(res["ser_p2_kf_b3"], dtype=float)
+    ser_dd = np.asarray(res["ser_dd_mmse"], dtype=float)
+    ser_em = np.asarray(res["ser_em"], dtype=float)
+
+    t_dd_ms = float(np.asarray(res["runtime_ms_dd"]).item())
+    t_em1_ms = float(np.asarray(res["runtime_ms_em1"]).item())
+    t_kf1_ms = float(np.asarray(res["runtime_ms_kf1"]).item())
+    t_bb3_ms = float(np.asarray(res["runtime_ms_bb3"]).item())
+
+    # =========================================================================
+    # Companion Figure 1 (Linear Y-Axis): EM Convergence, Channel NMSE & Doppler MAE
+    # =========================================================================
+    fig = plt.figure(figsize=(12.6, 8.8), dpi=180)
+    gs = gridspec.GridSpec(2, 2, height_ratios=[0.95, 1.18], hspace=0.34, wspace=0.26)
+
+    # Panel (a): EM Convergence (Linear Y-Axis)
+    ax_a = fig.add_subplot(gs[0, :])
+    conv_specs = [
+        (0, "#1f77b4", "-o", "SNR = 0 dB"),
+        (5, "#2ca02c", "--s", "SNR = 5 dB"),
+        (10, "#d62728", "-.^", "SNR = 10 dB"),
+    ]
+    for s_int, c, fmt, lbl in conv_specs:
+        key = f"em_conv_{s_int}dB"
+        if key in res:
+            ax_a.plot(iters, np.asarray(res[key], dtype=float), fmt, color=c, lw=2.2, ms=6.0, label=lbl)
+    ax_a.set_xticks(iters)
+    ax_a.set_xlabel(r"EM iterations ($\iota$)")
+    ax_a.set_ylabel("Channel NMSE (Linear Scale)")
+    ax_a.set_ylim(-0.004, 0.132)
+    ax_a.set_title(
+        "(a) Soft-Decision EM + Legendre Convergence vs. Iterations — Linear Y-Axis (OpenNTN NTN-CDL-C, 16x16 UPA, K=10)"
+    )
+    ax_a.grid(True, which="major", linestyle="--", alpha=0.45)
+    ax_a.legend(fontsize=9.2, ncol=3, loc="upper right")
+
+    # Zoomed linear inset in Panel (a) for SNR = 5 dB & 10 dB convergence detail
+    ax_a_in = ax_a.inset_axes([0.45, 0.19, 0.51, 0.36])
+    for s_int, c, fmt, _ in conv_specs[1:]:
+        key = f"em_conv_{s_int}dB"
+        if key in res:
+            ax_a_in.plot(iters, np.asarray(res[key], dtype=float), fmt, color=c, lw=1.8, ms=4.5)
+    ax_a_in.set_xticks(iters)
+    ax_a_in.set_ylim(-0.0008, 0.028)
+    ax_a_in.set_title("Linear Zoom: SNR = 5 dB & 10 dB", fontsize=8.0, pad=2.5)
+    ax_a_in.tick_params(labelsize=7.5)
+    ax_a_in.grid(True, linestyle=":", alpha=0.5)
+
+    # Panel (b): Channel Estimation NMSE vs. SNR (Linear Y-Axis)
+    ax_b = fig.add_subplot(gs[1, 0])
+    ax_b.plot(snr_arr, nmse_kf1, color="#a65628", ls="--", marker="x", lw=2.0, ms=6.0, label="Uncomp. SB-Kalman (B=1)")
+    ax_b.plot(snr_arr, nmse_pb, color="#d62728", ls="-.", marker="^", lw=2.0, ms=5.8, label="PB-MMSE + Phase-Time LS")
+    ax_b.plot(snr_arr, nmse_dd, color="#1f77b4", ls="-", marker="o", lw=2.2, ms=5.8, label="DD-MMSE + Legendre")
+    ax_b.plot(snr_arr, nmse_em, color="#e31a8c", ls="-", marker="s", lw=2.4, ms=6.0, label="Soft-Decision EM + Legendre (10 iters)")
+    ax_b.plot(snr_arr, nmse_ga1, color="#2ca02c", ls=":", marker="d", lw=2.2, ms=5.8, label="Uncomp. GA-Kalman (B=1)")
+    ax_b.set_xlabel("SNR (dB)")
+    ax_b.set_ylabel("Channel NMSE (Linear Scale)")
+    ax_b.set_ylim(-0.018, 0.59)
+    ax_b.set_title("(b) Channel Estimation NMSE vs. SNR (Linear Y-Axis)")
+    ax_b.grid(True, which="major", linestyle="--", alpha=0.45)
+    ax_b.legend(fontsize=7.5, loc="upper right")
+
+    # Zoomed linear inset in Panel (b) for SNR >= 2.5 dB (placed in clear right-middle whitespace)
+    ax_b_in = ax_b.inset_axes([0.52, 0.31, 0.44, 0.31])
+    mask_hi = snr_arr >= 2.5
+    ax_b_in.plot(snr_arr[mask_hi], nmse_kf1[mask_hi], color="#a65628", ls="--", marker="x", lw=1.6, ms=4.3)
+    ax_b_in.plot(snr_arr[mask_hi], nmse_pb[mask_hi], color="#d62728", ls="-.", marker="^", lw=1.6, ms=4.0)
+    ax_b_in.plot(snr_arr[mask_hi], nmse_dd[mask_hi], color="#1f77b4", ls="-", marker="o", lw=1.7, ms=4.0)
+    ax_b_in.plot(snr_arr[mask_hi], nmse_em[mask_hi], color="#e31a8c", ls="-", marker="s", lw=1.9, ms=4.3)
+    ax_b_in.plot(snr_arr[mask_hi], nmse_ga1[mask_hi], color="#2ca02c", ls=":", marker="d", lw=1.7, ms=4.0)
+    ax_b_in.set_ylim(-0.003, 0.138)
+    ax_b_in.set_xticks([2.5, 5.0, 7.5, 10.0])
+    ax_b_in.set_title("Linear Zoom (2.5–10 dB)", fontsize=7.6, pad=2.0)
+    ax_b_in.tick_params(labelsize=7.0)
+    ax_b_in.grid(True, linestyle=":", alpha=0.5)
+
+    # Panel (c): Doppler Estimation MAE vs. SNR (Linear Y-Axis + Linear Zoom excluding ESPRIT outlier scale)
+    ax_c = fig.add_subplot(gs[1, 1])
+    ax_c.plot(snr_arr, mae_esp, color="#ff7f0e", ls="--", marker="v", lw=2.0, ms=5.8, label="Subspace ESPRIT")
+    ax_c.plot(snr_arr, mae_pb, color="#d62728", ls="-.", marker="^", lw=2.0, ms=5.8, label="PB-MMSE + Phase-Time LS")
+    ax_c.plot(snr_arr, mae_cb, color="#9467bd", ls=":", marker="*", lw=2.2, ms=7.2, label="Correlation-Based (CB)")
+    ax_c.plot(snr_arr, mae_dd, color="#1f77b4", ls="-", marker="o", lw=2.2, ms=5.8, label="DD-MMSE + Legendre")
+    ax_c.plot(snr_arr, mae_em, color="#e31a8c", ls="-", marker="s", lw=2.4, ms=6.0, label="Soft-Decision EM + Legendre")
+    ax_c.set_xlabel("SNR (dB)")
+    ax_c.set_ylabel("Doppler Estimation MAE (Hz, Linear)")
+    ax_c.set_ylim(-200.0, 6500.0)
+    ax_c.set_title("(c) Doppler Estimation MAE vs. SNR (Linear Y-Axis)")
+    ax_c.grid(True, which="major", linestyle="--", alpha=0.45)
+    ax_c.legend(fontsize=7.5, loc="upper right")
+
+    # Linear zoomed inset for the 0–125 Hz algorithms placed cleanly below ESPRIT curve
+    ax_c_in = ax_c.inset_axes([0.11, 0.14, 0.52, 0.35])
+    ax_c_in.plot(snr_arr, mae_pb, color="#d62728", ls="-.", marker="^", lw=1.7, ms=4.2)
+    ax_c_in.plot(snr_arr, mae_cb, color="#9467bd", ls=":", marker="*", lw=1.9, ms=5.4)
+    ax_c_in.plot(snr_arr, mae_dd, color="#1f77b4", ls="-", marker="o", lw=1.8, ms=4.2)
+    ax_c_in.plot(snr_arr, mae_em, color="#e31a8c", ls="-", marker="s", lw=2.0, ms=4.4)
+    ax_c_in.set_ylim(-4.0, 126.0)
+    ax_c_in.set_title("Linear Zoom: 0–125 Hz (Excl. ESPRIT)", fontsize=7.6, pad=2.0)
+    ax_c_in.tick_params(labelsize=7.0)
+    ax_c_in.grid(True, linestyle=":", alpha=0.5)
+
+    fig.suptitle(
+        f"Uplink Data-Aided Channel & Doppler Estimation on OpenNTN ({channel_backend}) + Sionna 2 — "
+        f"Linear Y-Axis View (2 GHz, 600 km, 16x16 UPA, K=10)",
+        fontsize=11.3, fontweight="bold", y=0.985,
+    )
+    fig.savefig(out_dir / "paper2_fig1_reproduction_linear.png", dpi=180, bbox_inches="tight")
+    plt.close(fig)
+
+    # =========================================================================
+    # Companion Figure 2 (Linear Y-Axis): SB/BB-Kalman (B>=1) & 16-QAM SER
+    # =========================================================================
+    fig2, axes = plt.subplots(1, 2, figsize=(13.6, 5.5), dpi=180)
+
+    # Panel (a): Channel NMSE vs. SNR (Linear Y-Axis)
+    axes[0].plot(snr_arr, nmse_bb1, color="#a65628", ls="--", marker="x", lw=1.9, ms=5.5,
+                 label="Uncomp. SB-Kalman (B=1)")
+    axes[0].plot(snr_arr, nmse_bb2, color="#d62728", ls=":", marker="v", lw=1.9, ms=5.5,
+                 label="Uncomp. BB-Kalman (B=2)")
+    axes[0].plot(snr_arr, nmse_pb, color="#d4a017", ls="-.", marker="^", lw=2.0, ms=5.2,
+                 label="PB-MMSE + Phase-Time LS")
+    axes[0].plot(snr_arr, nmse_kf_da1, color="#00a8b5", ls="-", marker="d", lw=2.2, ms=5.5,
+                 label="LS-Comp. SB-Kalman (B=1)")
+    axes[0].plot(snr_arr, nmse_kf_da2, color="#9467bd", ls="--", marker="o", lw=2.0, ms=5.0,
+                 label="LS-Comp. BB-Kalman (B=2)")
+    axes[0].plot(snr_arr, nmse_kf_da3, color="#2ca02c", ls="-.", marker="^", lw=2.1, ms=5.2,
+                 label="LS-Comp. BB-Kalman (B=3)")
+    axes[0].plot(snr_arr, nmse_kf_da5, color="#ff7f0e", ls=":", marker="p", lw=2.1, ms=5.5,
+                 label="LS-Comp. BB-Kalman (B=5)")
+    axes[0].plot(snr_arr, nmse_dd, color="#1f77b4", ls="-", marker="o", lw=2.0, ms=5.2,
+                 label="DD-MMSE + Legendre")
+    axes[0].plot(snr_arr, nmse_em, color="#e31a8c", ls="-", marker="s", lw=2.4, ms=5.6,
+                 label="Soft-Decision EM + Legendre")
+    axes[0].set_title("(a) Uplink Phase-Time LS Doppler-Compensated SB/BB-Kalman (Linear Y-Axis)")
+    axes[0].set_xlabel("SNR (dB)")
+    axes[0].set_ylabel("Channel NMSE (Linear Scale)")
+    axes[0].set_ylim(-0.025, 1.12)
+    axes[0].grid(True, which="major", linestyle="--", alpha=0.45)
+    axes[0].legend(fontsize=6.8, loc="upper right", ncol=2, columnspacing=0.9, handlelength=2.1)
+
+    # Linear zoomed inset in Panel (a) placed cleanly between Uncomp. B=2 (y>=0.665) and lower curves
+    ax2a_in = axes[0].inset_axes([0.45, 0.22, 0.51, 0.32])
+    mask_0 = snr_arr >= 0.0
+    ax2a_in.plot(snr_arr[mask_0], nmse_bb1[mask_0], color="#a65628", ls="--", marker="x", lw=1.5, ms=4.0)
+    ax2a_in.plot(snr_arr[mask_0], nmse_pb[mask_0], color="#d4a017", ls="-.", marker="^", lw=1.5, ms=3.9)
+    ax2a_in.plot(snr_arr[mask_0], nmse_dd[mask_0], color="#1f77b4", ls="-", marker="o", lw=1.6, ms=3.9)
+    ax2a_in.plot(snr_arr[mask_0], nmse_em[mask_0], color="#e31a8c", ls="-", marker="s", lw=1.9, ms=4.2)
+    ax2a_in.plot(snr_arr[mask_0], nmse_kf_da1[mask_0], color="#00a8b5", ls="-", marker="d", lw=1.7, ms=4.0)
+    ax2a_in.plot(snr_arr[mask_0], nmse_kf_da3[mask_0], color="#2ca02c", ls="-.", marker="^", lw=1.7, ms=3.9)
+    ax2a_in.plot(snr_arr[mask_0], nmse_kf_da5[mask_0], color="#ff7f0e", ls=":", marker="p", lw=1.7, ms=4.0)
+    ax2a_in.set_ylim(-0.005, 0.215)
+    ax2a_in.set_xticks([0.0, 2.5, 5.0, 7.5, 10.0])
+    ax2a_in.set_title("Linear Zoom (0–10 dB, Excl. Uncomp. B=2)", fontsize=7.4, pad=2.0)
+    ax2a_in.tick_params(labelsize=6.9)
+    ax2a_in.grid(True, linestyle=":", alpha=0.5)
+
+    # Panel (b): Downstream 16-QAM Uncoded SER vs. SNR (Linear Y-Axis) + Runtime box
+    axes[1].plot(snr_arr, ser_perf, color="#3b4cc0", ls="-.", marker="o", lw=2.2, ms=5.5,
+                 label="Perfect CSI (16-QAM)")
+    axes[1].plot(snr_arr, ser_kf1, color="#a65628", ls="--", marker="x", lw=1.9, ms=5.8,
+                 label="Uncomp. SB-Kalman (B=1)")
+    axes[1].plot(snr_arr, ser_pb, color="#d4a017", ls="-.", marker="^", lw=1.9, ms=5.5,
+                 label="PB-MMSE + Phase-Time LS")
+    axes[1].plot(snr_arr, ser_kf_da1, color="#00a8b5", ls="-", marker="d", lw=2.1, ms=5.4,
+                 label="LS-Comp. SB-Kalman (B=1)")
+    axes[1].plot(snr_arr, ser_kf_da3, color="#2ca02c", ls="--", marker="^", lw=2.0, ms=5.2,
+                 label="LS-Comp. BB-Kalman (B=3)")
+    axes[1].plot(snr_arr, ser_dd, color="#1f77b4", ls="-", marker="o", lw=2.1, ms=5.4,
+                 label="DD-MMSE + Legendre")
+    axes[1].plot(snr_arr, ser_em, color="#e31a8c", ls="-", marker="s", lw=2.4, ms=5.8,
+                 label="Soft-Decision EM + Legendre")
+    axes[1].set_title("(b) Uplink 16-QAM Uncoded Symbol Error Rate (Linear Y-Axis)")
+    axes[1].set_xlabel("SNR (dB)")
+    axes[1].set_ylabel("Uncoded 16-QAM SER (Linear Scale)")
+    axes[1].set_ylim(-0.02, 0.70)
+    axes[1].grid(True, which="major", linestyle="--", alpha=0.45)
+    axes[1].legend(fontsize=7.5, loc="upper right")
+    axes[1].text(
+        0.97, 0.56,
+        f"Runtime / 10-UT frame ({device}):\n"
+        f"DD-MMSE + Leg.: {t_dd_ms:.2f} ms\n"
+        f"EM + Leg. (1 iter): {t_em1_ms:.2f} ms\n"
+        f"SB-Kalman (B=1): {t_kf1_ms:.2f} ms\n"
+        f"BB-Kalman (B=3): {t_bb3_ms:.2f} ms",
+        transform=axes[1].transAxes, ha="right", va="top", fontsize=7.7,
+        bbox=dict(boxstyle="round,pad=0.36", facecolor="#f7f9fc", edgecolor="#bbbbbb"),
+    )
+
+    fig2.suptitle(
+        "Uplink Doppler-Compensated SB/BB-Kalman (B>=1) vs. Data-Aided Estimators & 16-QAM SER — Linear Y-Axis View",
+        fontsize=11.3, fontweight="bold", y=0.985,
+    )
+    plt.tight_layout(rect=[0.0, 0.0, 1.0, 0.94])
+    fig2.savefig(out_dir / "paper2_fig2_bb_kalman_and_ser_linear.png", dpi=180)
+    plt.close(fig2)
 
 
 def main() -> None:
@@ -490,13 +722,30 @@ def main() -> None:
     parser.add_argument("--backend", type=str, choices=["openntn_cdl", "paper2_analytic"],
                         default="openntn_cdl", help="Channel backend: OpenNTN NTN-CDL-C (default) or Paper 2 analytic.")
     parser.add_argument("--seed", type=int, default=42, help="Random seed.")
+    parser.add_argument("--plot-linear-only", action="store_true",
+                        help="Generate linear-Y companion plots from existing saved NPZ without re-running or altering log-Y plots.")
     args = parser.parse_args()
+
+    RESULTS_DIR.mkdir(parents=True, exist_ok=True)
+    npz_path = RESULTS_DIR / f"paper2_results_{args.mode}_{args.backend}.npz"
+
+    if args.plot_linear_only:
+        if not npz_path.exists():
+            raise FileNotFoundError(f"Saved NPZ not found: {npz_path}")
+        env_path = RESULTS_DIR / "environment.json"
+        saved_dev = "cpu"
+        if env_path.exists():
+            saved_dev = json.loads(env_path.read_text(encoding="utf-8")).get("device", "cpu")
+        with np.load(npz_path) as data:
+            res_dict = {k: data[k] for k in data.files}
+        plot_paper2_linear_figures(res_dict, RESULTS_DIR, args.backend, saved_dev)
+        print(f"Linear-Y companion figures generated from {npz_path} into {RESULTS_DIR}")
+        return
 
     device = _resolve_device(args.device)
     cfg = Paper2Config(channel_backend=args.backend)
     num_frames, batch_size = (100, 25) if args.mode == "quick" else (1000, 50)
 
-    RESULTS_DIR.mkdir(parents=True, exist_ok=True)
     env = {
         "python": platform.python_version(),
         "torch": torch.__version__,
@@ -510,9 +759,10 @@ def main() -> None:
 
     t0 = time.perf_counter()
     res = run_reproduction(cfg, device, num_frames, batch_size, args.seed, RESULTS_DIR)
-    np.savez(RESULTS_DIR / f"paper2_results_{args.mode}_{args.backend}.npz", **res)
+    np.savez(npz_path, **res)
     print(f"\nCompleted in {time.perf_counter() - t0:.1f}s. Outputs saved to: {RESULTS_DIR}")
 
 
 if __name__ == "__main__":
     main()
+

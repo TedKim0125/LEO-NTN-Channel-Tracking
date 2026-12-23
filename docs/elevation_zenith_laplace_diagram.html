@@ -1,0 +1,203 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <script src="https://cdn.tailwindcss.com"></script>
+</head>
+<body class="bg-transparent text-[var(--foreground)] antialiased p-0 m-0">
+  <div class="py-2 space-y-2.5 min-w-0">
+    <!-- Single compact control row: interactive Elevation slider -->
+    <div class="flex flex-wrap items-center justify-between gap-x-4 gap-y-1.5 pb-2 border-b border-[var(--card-border)] text-xs">
+      <label class="flex items-center gap-2 font-medium min-w-0">
+        <span>拖动调节卫星仰角 α：</span>
+        <input id="elev-slider" type="range" min="30" max="85" step="1" value="50"
+          class="accent-[var(--primary)] w-32 sm:w-44 cursor-pointer" oninput="updateDiagram(this.value)" />
+      </label>
+      <div id="angle-readout" class="font-mono tabular-nums text-xs"></div>
+    </div>
+
+    <!-- 2-panel responsive SVG: (a) Elevation vs Zenith Angle | (b) Laplacian Angular Spectrum & 20 Sub-Rays -->
+    <div class="grid grid-cols-1 sm:grid-cols-12 gap-3 items-center">
+      <div class="sm:col-span-6 w-full overflow-x-auto">
+        <svg id="angle-svg" viewBox="0 0 380 245" class="w-full h-auto select-none"></svg>
+      </div>
+      <div class="sm:col-span-6 w-full overflow-x-auto">
+        <svg id="laplace-svg" viewBox="0 0 380 245" class="w-full h-auto select-none"></svg>
+      </div>
+    </div>
+
+    <!-- Concise takeaway bar -->
+    <div class="pt-1.5 border-t border-[var(--card-border)] text-xs text-[var(--muted-foreground)] leading-relaxed">
+      <strong class="text-[var(--foreground)]">核心关系：</strong>地面处 <span class="font-mono">仰角 α + 天顶角 θ_UT = 90°</span>（3GPP 表默认在 <span class="font-mono">α=50° → θ_UT=40°</span> 标定；当 α 变化时，所有簇的天顶角随 <span class="font-mono">-Δα</span> 同步平移以始终对准卫星）。右图展示每个簇如何用 <strong class="text-[var(--foreground)]">“中心密、两侧稀”的 20 条等功率子径</strong> 逼近尖峰厚尾的拉普拉斯角度功率谱。
+    </div>
+  </div>
+
+  <script>
+    const RAY_OFFSETS = [
+      -2.1551, -1.5195, -1.1481, -0.8844, -0.6797, -0.5129, -0.3715, -0.2492, -0.1413, -0.0447,
+       0.0447,  0.1413,  0.2492,  0.3715,  0.5129,  0.6797,  0.8844,  1.1481,  1.5195,  2.1551
+    ];
+
+    function arcPath(cx, cy, r, degStart, degEnd) {
+      // SVG angles: 0 deg = right (+x), -90 deg = up (+z in physics)
+      const rad1 = (degStart * Math.PI) / 180;
+      const rad2 = (degEnd * Math.PI) / 180;
+      const x1 = cx + r * Math.cos(rad1);
+      const y1 = cy + r * Math.sin(rad1);
+      const x2 = cx + r * Math.cos(rad2);
+      const y2 = cy + r * Math.sin(rad2);
+      const largeArc = Math.abs(degEnd - degStart) > 180 ? 1 : 0;
+      const sweep = degEnd > degStart ? 1 : 0;
+      return `M ${x1.toFixed(1)} ${y1.toFixed(1)} A ${r} ${r} 0 ${largeArc} ${sweep} ${x2.toFixed(1)} ${y2.toFixed(1)}`;
+    }
+
+    function drawAnglePanel(alphaDeg) {
+      const alpha = Number(alphaDeg);
+      const thetaUt = 90 - alpha;
+      const thetaSat = 90 + alpha;
+      const deltaAlpha = alpha - 50;
+
+      document.getElementById('angle-readout').innerHTML =
+        `<span class="text-[#16a34a] font-semibold">仰角 α=${alpha}°</span> | ` +
+        `<span class="text-[#2563eb] font-semibold">地面天顶角 θ_UT=${thetaUt}°</span> | ` +
+        `<span class="text-[#9333ea] font-semibold">星端天顶角 θ_SAT=${thetaSat}°</span> ` +
+        `<span class="text-[var(--muted-foreground)]">(Δα=${deltaAlpha >= 0 ? '+' : ''}${deltaAlpha}°)</span>`;
+
+      const svg = document.getElementById('angle-svg');
+      const ox = 95, oy = 206;
+      const R = 152;
+      const rad = (alpha * Math.PI) / 180;
+      const sx = ox + R * Math.cos(rad);
+      const sy = oy - R * Math.sin(rad);
+
+      // Arcs at UT: Horizon (0 deg) up to LoS (-alpha deg), and Zenith (-90 deg) down to LoS (-alpha deg)
+      const elevArc = arcPath(ox, oy, 62, -alpha, 0);
+      const zenUtArc = arcPath(ox, oy, 76, -90, -alpha);
+      // Arc at Satellite: +z up (-90 deg) clockwise to downward ray (180 - alpha deg)
+      const zenSatArc = arcPath(sx, sy, 32, -90, 180 - alpha);
+
+      const elevLblRad = (-alpha / 2) * Math.PI / 180;
+      const zenLblRad = ((-90 - alpha) / 2) * Math.PI / 180;
+
+      svg.innerHTML = `
+        <defs>
+          <marker id="a-up" viewBox="0 0 10 10" refX="7" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+            <path d="M 0 1 L 10 5 L 0 9 z" fill="currentColor" />
+          </marker>
+          <marker id="a-los" viewBox="0 0 10 10" refX="7" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+            <path d="M 0 1 L 10 5 L 0 9 z" fill="#ea580c" />
+          </marker>
+        </defs>
+
+        <text x="12" y="19" font-size="12" font-weight="700" fill="currentColor">(a) 仰角 α 与天顶角 θ 的几何定义</text>
+
+        <!-- Ground Horizon Line (+x) -->
+        <line x1="25" y1="${oy}" x2="352" y2="${oy}" stroke="currentColor" stroke-width="1.8" opacity="0.65" />
+        <text x="275" y="${oy + 18}" font-size="12" fill="var(--muted-foreground)">水平地平面 (90°)</text>
+
+        <!-- UT Zenith Axis (+z vertical up) -->
+        <line x1="${ox}" y1="${oy}" x2="${ox}" y2="34" stroke="#2563eb" stroke-width="1.8" stroke-dasharray="4 3" marker-end="url(#a-up)" />
+        <text x="${ox - 36}" y="44" font-size="12" font-weight="700" fill="#2563eb">天顶 +z (0°)</text>
+
+        <!-- Satellite local +z vertical up -->
+        <line x1="${sx}" y1="${sy}" x2="${sx}" y2="${Math.max(24, sy - 46)}" stroke="#9333ea" stroke-width="1.4" stroke-dasharray="3 3" />
+
+        <!-- LoS Ray UT -> Satellite -->
+        <line x1="${ox}" y1="${oy}" x2="${sx - 6 * Math.cos(rad)}" y2="${sy + 6 * Math.sin(rad)}" stroke="#ea580c" stroke-width="2.5" marker-end="url(#a-los)" />
+
+        <!-- Cluster sub-ray cone around LoS at UT (+/- 7 deg ZSA) -->
+        <line x1="${ox}" y1="${oy}" x2="${ox + 115 * Math.cos((alpha + 7) * Math.PI / 180)}" y2="${oy - 115 * Math.sin((alpha + 7) * Math.PI / 180)}" stroke="#2563eb" stroke-width="1.1" stroke-dasharray="2 2" opacity="0.65" />
+        <line x1="${ox}" y1="${oy}" x2="${ox + 115 * Math.cos((alpha - 7) * Math.PI / 180)}" y2="${oy - 115 * Math.sin((alpha - 7) * Math.PI / 180)}" stroke="#2563eb" stroke-width="1.1" stroke-dasharray="2 2" opacity="0.65" />
+
+        <!-- Elevation Arc (Green) -->
+        <path d="${elevArc}" fill="none" stroke="#16a34a" stroke-width="2.4" />
+        <text x="${ox + 72 * Math.cos(elevLblRad)}" y="${oy + 72 * Math.sin(elevLblRad) + 4}" font-size="12" font-weight="700" fill="#16a34a">α=${alpha}°</text>
+
+        <!-- UT Zenith Arc (Blue) -->
+        <path d="${zenUtArc}" fill="none" stroke="#2563eb" stroke-width="2.4" />
+        <text x="${ox + 92 * Math.cos(zenLblRad) - 10}" y="${oy + 92 * Math.sin(zenLblRad)}" font-size="12" font-weight="700" fill="#2563eb">θ_UT=${thetaUt}°</text>
+
+        <!-- Satellite Zenith Arc (Purple) -->
+        <path d="${zenSatArc}" fill="none" stroke="#9333ea" stroke-width="2" />
+        <text x="${Math.min(282, sx + 36)}" y="${sy + 14}" font-size="12" font-weight="700" fill="#9333ea">θ_SAT=${thetaSat}°</text>
+
+        <!-- UT & Satellite nodes -->
+        <circle cx="${ox}" cy="${oy}" r="6" fill="#ea580c" />
+        <text x="${ox - 26}" y="${oy + 19}" font-size="12" font-weight="700" fill="currentColor">UT k</text>
+
+        <rect x="${sx - 13}" y="${sy - 8}" width="26" height="16" rx="3" fill="#0ea5e9" />
+        <text x="${Math.max(135, sx - 28)}" y="${Math.max(34, sy - 13)}" font-size="12" font-weight="700" fill="currentColor">LEO 卫星</text>
+      `;
+    }
+
+    function drawLaplacePanel() {
+      const svg = document.getElementById('laplace-svg');
+      const x0 = 195, yBase = 192, widthScale = 58, peakH = 128;
+
+      // Laplace curve P(x) = exp(-sqrt(2)|x|) vs Gaussian curve exp(-x^2 / 2)
+      let lapPts = [], gauPts = [];
+      for (let x = -2.5; x <= 2.501; x += 0.05) {
+        const px = x0 + x * widthScale;
+        const yLap = yBase - peakH * Math.exp(-Math.SQRT2 * Math.abs(x));
+        const yGau = yBase - peakH * 0.78 * Math.exp(-0.5 * x * x);
+        lapPts.push(`${px.toFixed(1)},${yLap.toFixed(1)}`);
+        gauPts.push(`${px.toFixed(1)},${yGau.toFixed(1)}`);
+      }
+
+      // 20 equal-power sub-ray stems at exact 3GPP Table 7.5-3 offsets
+      let stems = '';
+      RAY_OFFSETS.forEach((off) => {
+        const px = x0 + off * widthScale;
+        const envY = yBase - peakH * Math.exp(-Math.SQRT2 * Math.abs(off));
+        stems += `
+          <line x1="${px.toFixed(1)}" y1="${yBase}" x2="${px.toFixed(1)}" y2="${(yBase - 36).toFixed(1)}" stroke="#ea580c" stroke-width="1.7" opacity="0.88" />
+          <circle cx="${px.toFixed(1)}" cy="${envY.toFixed(1)}" r="2.5" fill="#2563eb" />
+        `;
+      });
+
+      svg.innerHTML = `
+        <text x="12" y="19" font-size="12" font-weight="700" fill="currentColor">(b) 拉普拉斯角度功率谱与 20 子径展开</text>
+
+        <!-- Axes -->
+        <line x1="36" y1="${yBase}" x2="356" y2="${yBase}" stroke="currentColor" stroke-width="1.5" opacity="0.65" />
+        <line x1="${x0}" y1="42" x2="${x0}" y2="${yBase}" stroke="currentColor" stroke-width="1.2" stroke-dasharray="3 3" opacity="0.5" />
+
+        <!-- Gaussian comparison (dashed) -->
+        <polyline points="${gauPts.join(' ')}" fill="none" stroke="#9333ea" stroke-width="1.6" stroke-dasharray="4 3" opacity="0.8" />
+        <!-- Laplacian PAS curve (solid) -->
+        <polyline points="${lapPts.join(' ')}" fill="#2563eb" fill-opacity="0.12" stroke="#2563eb" stroke-width="2.3" />
+
+        <!-- 20 Sub-ray equal-power stems -->
+        ${stems}
+
+        <!-- X-axis ticks in units of sigma_AS (e.g., cASA = 11 deg) -->
+        <text x="${x0 - 2 * widthScale - 12}" y="${yBase + 16}" font-size="12" fill="var(--muted-foreground)">-2σ</text>
+        <text x="${x0 - widthScale - 10}" y="${yBase + 16}" font-size="12" fill="var(--muted-foreground)">-1σ</text>
+        <text x="${x0 - 10}" y="${yBase + 16}" font-size="12" font-weight="700" fill="currentColor">0°</text>
+        <text x="${x0 + widthScale - 8}" y="${yBase + 16}" font-size="12" fill="var(--muted-foreground)">+1σ</text>
+        <text x="${x0 + 2 * widthScale - 8}" y="${yBase + 16}" font-size="12" fill="var(--muted-foreground)">+2σ</text>
+        <text x="86" y="234" font-size="12" fill="var(--muted-foreground)">相对簇中心的偏置角 Δθ (σ = cASA = 11°)</text>
+
+        <!-- Legend annotations -->
+        <text x="212" y="60" font-size="12" font-weight="700" fill="#2563eb">— 拉普拉斯谱 (尖峰厚尾)</text>
+        <text x="212" y="77" font-size="12" fill="#9333ea">-- 高斯分布 (对比)</text>
+        <text x="212" y="95" font-size="12" font-weight="600" fill="#ea580c">│ 20 条等功率子径位置</text>
+        <text x="218" y="111" font-size="12" fill="var(--muted-foreground)">中心排布密、两侧排布稀</text>
+      `;
+    }
+
+    function updateDiagram(val) {
+      drawAnglePanel(val);
+    }
+
+    window.addEventListener('themechange', () => {
+      drawAnglePanel(document.getElementById('elev-slider').value);
+      drawLaplacePanel();
+    });
+
+    drawAnglePanel(50);
+    drawLaplacePanel();
+  </script>
+</body>
+</html>
