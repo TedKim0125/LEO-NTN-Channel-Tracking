@@ -20,7 +20,7 @@ import argparse
 import sys
 
 from .kalman import exp_kalman
-from .doppler_aided import exp_paper2, exp_doppler_comp
+from .doppler_aided import exp_paper2, exp_doppler_comp, exp_kalman_hypothesis
 
 
 def _run_with_argv(fn, argv: list[str]) -> None:
@@ -39,9 +39,9 @@ def main() -> None:
     parser.add_argument(
         "--stage",
         type=str,
-        choices=["kalman", "bb_kalman", "doppler_comp", "paper2", "all"],
+        choices=["kalman", "bb_kalman", "doppler_comp", "paper2", "kalman_hypothesis", "all"],
         default="paper2",
-        help="Experiment stage: 'kalman', 'bb_kalman', 'doppler_comp', 'paper2' (data-aided), or 'all'.",
+        help="Experiment stage: 'kalman', 'bb_kalman', 'doppler_comp', 'paper2', 'kalman_hypothesis', or 'all'.",
     )
     parser.add_argument(
         "--mode",
@@ -98,6 +98,17 @@ def main() -> None:
     if args.stage in ("paper2", "all"):
         _run_with_argv(
             exp_paper2.main,
+            [
+                "--mode", args.mode,
+                "--device", args.device,
+                "--backend", args.backend,
+                "--seed", str(args.seed),
+            ],
+        )
+
+    if args.stage == "kalman_hypothesis":
+        _run_with_argv(
+            exp_kalman_hypothesis.main,
             [
                 "--mode", args.mode,
                 "--device", args.device,
