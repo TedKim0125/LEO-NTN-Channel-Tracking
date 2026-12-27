@@ -1,19 +1,24 @@
 """Unified CLI entry point for the LEO Channel Tracking & Doppler Estimation project.
 
-Stages:
-  - ``--stage kalman``    : Stage 1 Preliminary Study — Paper 1 SB-Kalman (B=1) & BB-Kalman (B=3)
-                            all experiments (Exp. 1-5), saved under ``results/kalman/``.
-  - ``--stage bb_kalman`` : Stage 1 subset — Paper 1 BB-Kalman experiments (Exp. 4-5 only).
-  - ``--stage paper2``    : Stage 2 Core Study — Paper 2 Uncompensated Doppler PB-MMSE / DD-MMSE / EM
-                            vs. SB/BB-Kalman, GA-Kalman, CB [7], ESPRIT [5], saved under ``results/paper2/``.
-  - ``--stage all``       : Run both Stage 1 (Exp. 1-5) and Stage 2 (Paper 2) end-to-end.
-  - ``--stage transition`` : Five-way B=1 comparison and a raw vs. derotated KF equivalence check.
-  - ``--stage process_noise`` : BB-Kalman and amplitude/phase EKF paired at B=3.
-  - ``--stage kalman_hypothesis`` : Kalman, EKF and MMSE/EM benchmarks including BER, SER and runtime.
+Stages (all symbol-by-symbol):
+  - ``--stage kalman``            : Uplink mMIMO-OFDM symbol-by-symbol tracking suite (Exp. 1-3),
+                                    saved under ``results/kalman/``.
+  - ``--stage doppler_comp``      : Phase-Time LS Doppler regression, compensation & Big-O complexity,
+                                    saved under ``results/doppler_comp/``.
+  - ``--stage paper2``            : Uplink data-aided (PB-MMSE / DD-MMSE / Soft-EM) vs. symbol-by-symbol
+                                    Kalman (PB-Kalman / DD-Kalman / GA-Kalman / EKF), CB, and ESPRIT,
+                                    saved under ``results/paper2/``.
+  - ``--stage kalman_hypothesis`` : Controlled state-transition & symbol-feedback ablation + full
+                                    NMSE / BER / SER / runtime benchmark, saved under ``results/kalman_hypothesis/``.
+  - ``--stage process_noise``     : Paired symbol-by-symbol comparison of PB-Kalman, DD-Kalman, GA-Kalman,
+                                    and EKF with per-symbol profiles, saved under ``results/process_noise/``.
+  - ``--stage transition``        : Paired 7-method comparison with raw-vs-derotated KF equivalence audit,
+                                    saved under ``results/transition/``.
+  - ``--stage all``               : Run ``kalman`` (Exp. 1-3), ``doppler_comp``, and ``paper2`` end-to-end.
 
 Usage:
-    python -m leo_channel_tracking.run_project --stage paper2 --mode quick --device auto
-    python -m leo_channel_tracking.run_project --stage bb_kalman --mode full --device auto
+    python -m leo_channel_tracking.run_project --stage transition --mode quick --device auto
+    python -m leo_channel_tracking.run_project --stage kalman_hypothesis --mode quick --device auto
     python -m leo_channel_tracking.run_project --stage all --mode full --device auto
 """
 
@@ -37,12 +42,12 @@ def _run_with_argv(fn, argv: list[str]) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Unified LEO Channel Tracking & Doppler Estimation Suite (OpenNTN + Sionna 2)"
+        description="Unified LEO Symbol-by-Symbol Channel Tracking & Doppler Estimation Suite (OpenNTN + Sionna 2)"
     )
     parser.add_argument(
         "--stage",
         type=str,
-        choices=["kalman", "bb_kalman", "doppler_comp", "paper2", "kalman_hypothesis", "process_noise", "transition", "all"],
+        choices=["kalman", "doppler_comp", "paper2", "kalman_hypothesis", "process_noise", "transition", "all"],
         default="paper2",
         help="Experiment stage. Run kalman_hypothesis, transition and process_noise separately from 'all'.",
     )
@@ -51,19 +56,19 @@ def main() -> None:
         type=str,
         choices=["quick", "full"],
         default="quick",
-        help="'quick' (CPU-friendly verification) or 'full' (RTX GPU large Monte Carlo).",
+        help="'quick' (CPU-friendly verification) or 'full' (large Monte Carlo).",
     )
     parser.add_argument(
         "--device",
         type=str,
         default="auto",
-        help="'auto' (CUDA RTX GPU if available, else CPU), 'cpu', or 'cuda:0'.",
+        help="'auto' (CUDA GPU if available, else CPU), 'cpu', or 'cuda:0'.",
     )
     parser.add_argument(
         "--exps",
         type=str,
         default=None,
-        help="Optional comma list of Kalman experiments (e.g. '4,5') when --stage is kalman/all.",
+        help="Optional comma list of Kalman experiments (e.g. '1,2,3') when --stage is kalman/all.",
     )
     parser.add_argument(
         "--backend",
@@ -82,8 +87,8 @@ def main() -> None:
     if args.stage == "process_noise":
         exp_process_noise.run(args.mode, args.device, args.backend, args.seed)
 
-    if args.stage in ("kalman", "bb_kalman", "all"):
-        exps_arg = args.exps or ("4,5" if args.stage == "bb_kalman" else "1,2,3,4,5")
+    if args.stage in ("kalman", "all"):
+        exps_arg = args.exps or "1,2,3"
         _run_with_argv(
             exp_kalman.main,
             [

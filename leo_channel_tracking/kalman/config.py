@@ -1,11 +1,4 @@
-"""Configuration dataclasses for SB-Kalman channel tracking on OpenNTN + Sionna 2.
-
-Default parameters align with:
-- Paper 1: T. Yue, A. Liu, and X. Liang, "Block-Based Kalman Channel Tracking for
-  LEO Satellite Communication With Massive MIMO," IEEE Commun. Lett., 2023.
-- Ref. [14]: J. Zhu, M. Fei Siyau, and K. Keong Loo, "Channel Tracking Scheme Using
-  Block-Based Kalman Algorithm for MIMO Wireless Systems," IEEE SPAWC, 2007.
-"""
+"""Configuration dataclasses for symbol-by-symbol Kalman channel tracking on OpenNTN + Sionna 2."""
 
 from dataclasses import dataclass, field
 from typing import List, Literal, Optional
@@ -20,7 +13,6 @@ class ChannelConfig:
     model_type: Literal["cdl", "dense_urban", "urban", "sub_urban"] = "cdl"
     cdl_profile: Literal["A", "B", "C", "D"] = "C"
 
-    # Paper 1 Section IV LEO parameters
     carrier_frequency: float = 20e9         # 20 GHz (Ka-band)
     satellite_height: float = 500e3         # 500 km or 1000 km [m]
     elevation_angle: float = 30.0           # 30 deg minimum elevation
@@ -46,16 +38,11 @@ class ChannelConfig:
     # - "doppler_aware": OpenNTN applies full orbital Doppler; Kalman A includes
     #   estimated satellite phase rotation with optional fractional residual error.
     # - "residual_only": OpenNTN applies only the residual uncompensated satellite
-    #   Doppler (plus UT Doppler); Kalman A uses identity/AR(1) (Ref. [14] style).
+    #   Doppler (plus UT Doppler); Kalman A uses identity/AR(1).
     doppler_mode: Literal["doppler_aware", "residual_only"] = "doppler_aware"
-    # Fractional Doppler estimation / pre-compensation residual (e.g., 0.005 = 0.5% residual)
-    # At 500 km (407 kHz) -> ~2.0 kHz residual; at 1000 km (360 kHz) -> ~1.8 kHz residual.
-    # Set to 0.0 for ideal satellite Doppler compensation (leaving only UT Doppler).
     doppler_residual_ratio: float = 0.005
 
     # --- System-level random topology (model_type in dense_urban/urban/sub_urban) ---
-    # Follows OpenNTN example/BER_sims.ipynb & channel_response.ipynb:
-    # gen_single_sector_topology + satellite pointed at the (first) UT.
     num_ut: int = 1                          # UTs dropped per topology (each = 1 link)
     ut_speed_min_kmh: float = 0.0            # Random UT speed range [km/h]
     ut_speed_max_kmh: float = 120.0
@@ -86,9 +73,9 @@ class ChannelConfig:
 class FrameConfig:
     """Data frame and modulation configuration."""
 
-    data_rate_bps: float = 960e3            # Paper 1 & Ref. [14]: 960 kbps
-    num_bits_per_symbol: int = 2            # QPSK (Ref. [14] Table I)
-    frame_length: int = 200                 # Paper 1 & Ref. [14]: F = 200 data symbols
+    data_rate_bps: float = 960e3
+    num_bits_per_symbol: int = 2            # QPSK
+    frame_length: int = 200                 # F = 200 data symbols
     num_pilot_symbols: Optional[int] = None # Default: max(2, num_tx_ant) orthogonal pilots
 
     @property
@@ -102,23 +89,16 @@ class FrameConfig:
 
 @dataclass
 class KalmanConfig:
-    """SB-Kalman tracker parameters (block_size=1; extensible to BB-Kalman)."""
+    """Symbol-by-symbol Kalman tracker parameters."""
 
-    block_size: int = 1                     # 1 => Symbol-Based (SB) Kalman
     # State transition matrix mode:
-    # - "identity": A = I (Ref. [14] random walk)
+    # - "identity": A = I (random walk)
     # - "doppler_aware": A = alpha_ut * exp(j 2 pi nu_sat_hat T_s) * I (ephemeris/oracle ref)
-    # - "paper2_ls": A built from Paper 2 Eqs. (6)-(12) pilot PB-MMSE + Phase-Time LS
-    #   Doppler estimation & compensation (zero oracle Doppler knowledge)
+    # - "paper2_ls": A built from pilot PB-MMSE + Phase-Time LS Doppler estimation
     a_mode: Literal["identity", "doppler_aware", "paper2_ls"] = "doppler_aware"
-    # Length S of frame-start Zadoff-Chu pilot preamble for Paper 2 Eqs. (6)-(12) (Table I: S=15)
     num_doppler_pilots: int = 15
-    # Process noise covariance Q = q_var * I; if None, automatically calibrated
-    # from the channel step variance over one symbol period.
     q_var: Optional[float] = None
-    # Initial covariance P_0: "pilot_cov" (theoretical LS error cov) or "zero" (Ref. [14])
     init_p_mode: Literal["pilot_cov", "zero"] = "pilot_cov"
-    # Initial CSI at frame start: "pilot_ls" or "perfect_t0"
     init_csi_mode: Literal["pilot_ls", "perfect_t0"] = "pilot_ls"
 
 

@@ -16,8 +16,8 @@ prof=[r for r in read('per_symbol.csv') if float(r['snr_db'])==5]
 assert (len(paper),len(current),len(prof))==(16,7,75)
 def vals(rows,k):
     return np.array([float(t[k]) for t in rows])
-styles={'pb':('#545E6B','s',(0,(1.4,1.6))),'fix':('#B07500','^',(0,(5,1.5,1,1.5))),
-        'dd':('#006ABD','o',(0,(3.0,1.35))),'ga':('#181D26','x','-')}
+styles={'pb':('#D49B00','^','-.' ),'fix':('#A65628','s','--'),
+        'dd':('#006ABD','o','-'),'ga':('#009E73','P',':')}
 plt.rcParams.update({'font.family':'DejaVu Sans','font.size':9,'axes.edgecolor':'#546071',
                      'text.color':'#18283a','axes.labelcolor':'#18283a','xtick.color':'#18283a',
                      'ytick.color':'#18283a','axes.linewidth':.7,'axes.axisbelow':True})
@@ -30,7 +30,7 @@ for i,ax in enumerate(axs):
     ax.yaxis.set_minor_formatter(NullFormatter())
     ax.grid(which='major',color='#d9e0e8',lw=.55)
     ax.grid(which='minor',axis='y',color='#e6ebf0',lw=.34)
-    ax.set_title(['(a) Paper, Fig. 1(b) · approximate','(b) Project · matched Doppler KF','(c) Feedback errors at 5 dB'][i],pad=8,fontsize=10,weight='bold')
+    ax.set_title(['(a) Literature Fig. 1(b) · digitized','(b) Matched Doppler Kalman','(c) Feedback errors at 5 dB'][i],pad=8,fontsize=10,weight='bold')
     ax.tick_params(labelsize=8)
     if i<2:
         ax.set_ylim(3.5e-4,1)
@@ -46,13 +46,13 @@ for i,ax in enumerate(axs):
         ax.set_ylim(2e-4,1)
 def draw(ax,x,y,key,name,ms=4.2):
     c,m,line=styles[key]
-    ax.plot(x,y,label=name,color=c,ls=line,marker=m,lw=1.45,ms=ms,mfc='white',mew=1.15)
+    ax.plot(x,y,label=name,color=c,ls=line,marker=m,lw=1.55,ms=ms,mfc='white',mew=1.15)
 for k,label,col in [('pb','PB-MMSE','PB-MMSE'),('fix','Kalman [4]','Kalman [4]'),('ga','GA-Kalman','GA-Kalman')]:
     draw(axs[0],vals(paper,'snr_db'),vals(paper,col),k,label,3.6)
-for k,label,col in [('pb','PB-MMSE','pb_prediction'),('fix','KF · PB decisions','rotation_pb'),
-                    ('dd','Doppler DD-KF','rotation_dd'),('ga','Matched GA-KF','rotation_ga')]:
+for k,label,col in [('pb','PB-MMSE','pb_prediction'),('fix','PB-Kalman','rotation_pb'),
+                    ('dd','DD-Kalman','rotation_dd'),('ga','GA-Kalman','rotation_ga')]:
     draw(axs[1],vals(current,'snr_db'),vals(current,col+'_nmse'),k,label,4.8)
-for k,col,label in [('fix','pb','PB decisions'),('dd','dd','KF decisions')]:
+for k,col,label in [('fix','pb','PB decisions'),('dd','dd','DD-Kalman decisions')]:
     v=vals(prof,col+'_errors').reshape(-1,5).sum(1)/vals(prof,'links').reshape(-1,5).sum(1)
     draw(axs[2],np.arange(3,75,5),v,k,label,4)
 for ax,loc in zip(axs,['lower left','lower left','upper left']):

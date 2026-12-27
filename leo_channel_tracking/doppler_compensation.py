@@ -16,11 +16,10 @@ SatComs With Uncompensated Doppler," IEEE WCL, 2026 (Section III-A, Eqs. 6-12):
          h_pred_k = alpha_hat * exp(+j 2*pi*nu_hat * k * T_s)
 
 Used identically by BOTH:
-  - Stage 1 (`leo_channel_tracking/kalman/`): replaces oracle/ephemeris satellite
-    Doppler in SB-Kalman (B=1) and BB-Kalman (B>=1) with realistic pilot-based
-    Doppler estimation + compensation.
-  - Stage 2 (`leo_channel_tracking/doppler_aided/`): drives Paper 2 Stage 1 and
-    full Doppler-compensated SB/BB-Kalman (B>=1) baselines.
+  - `leo_channel_tracking/kalman/`: replaces oracle/ephemeris satellite Doppler in
+    symbol-by-symbol Kalman tracking with pilot-based Doppler estimation + compensation.
+  - `leo_channel_tracking/doppler_aided/`: drives Stage-1 PB-MMSE and Doppler-aware
+    symbol-by-symbol Kalman (`PB-Kalman`, `DD-Kalman`, `GA-Kalman`) and EKF trackers.
 """
 
 from __future__ import annotations

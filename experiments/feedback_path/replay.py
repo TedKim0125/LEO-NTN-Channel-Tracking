@@ -45,7 +45,7 @@ def main():
 
             def run():
                 return estimators.kalman_beamspace_tracker(
-                    y.cdouble(), xp, None, st, r, xi, T, block_size=1, mode="dd_kalman",
+                    y.cdouble(), xp, None, st, r, xi, T, mode="dd_kalman",
                     doppler_aided_a=True, record_prior=True,
                 )
 

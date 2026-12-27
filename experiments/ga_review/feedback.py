@@ -4,7 +4,7 @@ from pathlib import Path
 import torch
 from leo_channel_tracking.doppler_aided.exp_transition import (
     OpenNTNPaper2Channel, Paper2Config, Paper2Estimators,
-    kalman_beamspace_tracker, _hard_16qam_data, run_group1_raw_y_sb_kalman,
+    kalman_beamspace_tracker, _hard_16qam_data, run_group1_raw_y_kalman,
 )
 
 out = Path(__file__).resolve().parent
@@ -37,9 +37,9 @@ def main():
             xp=b.x_pilots.reshape(-1,S)
             st=est.stage1_pb_mmse(y,xp,r)
             pb=_hard_16qam_data(y[:,S:],st.h_pred_all[:,S:],r,xi).to(y.dtype)
-            fixed=run_group1_raw_y_sb_kalman(y,xp,None,pb,st,r,T,True,"pb_mmse")
+            fixed=run_group1_raw_y_kalman(y,xp,None,pb,st,r,T,True,"pb_mmse")
             def kf(feedback=None, mode="dd_kalman", q=None, doppler=True):
-                return kalman_beamspace_tracker(y,xp,feedback,st,r,xi,T,block_size=1,mode=mode,
+                return kalman_beamspace_tracker(y,xp,feedback,st,r,xi,T,mode=mode,
                                                 q_var=q,doppler_aided_a=doppler)
             dd=kf()
             # This legacy branch and the Q=2 ablation are project controls.

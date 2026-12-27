@@ -56,16 +56,15 @@ def amplitude_phase_ekf(
     beta: torch.Tensor,
     ut_hz2: torch.Tensor,
     *,
-    block_size: int = 3,
     rho_a: float = 1.0,
     rho_omega: float = 1.0,
     record_prior: bool = False,
 ) -> EstimatorResult:
-    """Track [amplitude, amplitude slope, phase, residual radians/symbol].
+    """Symbol-by-symbol EKF tracking [amplitude, amplitude slope, phase, residual rad/symbol].
 
     y_tilde is [links, symbols], beta and sigma_eff2 are per link, and ut_hz2
     is a statistical scalar or a value per link. Only pilot estimates and
-    previous blocks feed the current block's hard decisions. nu_hat_hz is
+    previous symbols feed the current symbol's hard decision. nu_hat_hz is
     the final posterior frequency, never used to re-detect past symbols.
 
     Rotating the observation by the predicted phase makes the real Jacobian
@@ -73,8 +72,8 @@ def amplitude_phase_ekf(
     Each column of p, c, u holds the position variance, cross covariance and
     slope variance for one pair (amplitude or phase).
     """
-    if block_size < 1 or not (0 <= rho_a <= 1 and 0 <= rho_omega <= 1):
-        raise ValueError("block_size must be positive and slope correlations must be in [0, 1]")
+    if not (0 <= rho_a <= 1 and 0 <= rho_omega <= 1):
+        raise ValueError("slope correlations must be in [0, 1]")
     S, T = cfg.num_pilots, cfg.ofdm_symbol_duration_s
     links, length = y_tilde.shape
     if not 1 < S < length:
@@ -101,13 +100,10 @@ def amplitude_phase_ekf(
     h_hat[:, :S] = stage1.h_pred_all[:, :S]
     detected = torch.empty_like(y_tilde[:, S:])
     priors = []
-    previous_length = S
 
-    for start in range(S, length, block_size):
-        end = min(start + block_size, length)
-        # Distance between actual centers, including a shortened final block.
-        D = (previous_length + end - start) / 2
-        previous_length = end - start
+    for s in range(S, length):
+        # First data symbol bridges from pilot midpoint (S+1)/2 to s=S+1 (1-based); thereafter D=1.
+        D = (S + 1) / 2.0 if s == S else 1.0
         a = (a + D * slope[:, 0]).clamp_min(1e-8)
         theta = theta + D * slope[:, 1]
         slope = rho * slope
@@ -116,18 +112,18 @@ def amplitude_phase_ekf(
         c = rho * (c + D * u)
         u = rho.square() * u + drive
 
-        block = y[:, start:end]
+        y_s = y[:, s]
         unit = torch.exp(1j * theta)
         if record_prior:
-            priors.append((a * unit)[:, None] * rotation[:, start:end])
-        equalized = block * (a * unit.conj() / (a.square() + r))[:, None]
-        decisions = xi[(equalized[:, :, None] - xi).abs().argmin(dim=-1)]
-        detected[:, start-S:end-S] = decisions
+            priors.append(a * unit * rotation[:, s])
+        equalized = y_s * (a * unit.conj() / (a.square() + r))
+        decision = xi[(equalized[:, None] - xi).abs().argmin(dim=-1)]
+        detected[:, s - S] = decision
 
-        # Conditional on correct decisions the projected observation has
-        # complex variance r/E, split equally between the two quadratures.
-        energy = decisions.abs().square().sum(dim=1)
-        z = (decisions.conj() * block).sum(dim=1) * unit.conj() / energy
+        # Conditional on a correct decision, the projected observation has
+        # complex variance r / |d|^2, split equally between the two quadratures.
+        energy = decision.abs().square()
+        z = (decision.conj() * y_s) * unit.conj() / energy
         innovation = torch.stack((z.real - a, z.imag), dim=1)
         jac = torch.stack((torch.ones_like(a), a), dim=1)
         noise = (r / (2 * energy))[:, None]
@@ -139,9 +135,11 @@ def amplitude_phase_ekf(
         theta = theta + delta[:, 1]
         u = (u - (jac * c).square() / denom).clamp_min(0)
         p, c = p * noise / denom, c * noise / denom
-        h_hat[:, start:end] = (a * torch.exp(1j * theta))[:, None] * rotation[:, start:end]
+        h_hat[:, s] = (a * torch.exp(1j * theta)) * rotation[:, s]
 
     return EstimatorResult(
-        h_hat_all=h_hat, syms_hat=detected, nu_hat_hz=nu_p + slope[:, 1] / (2 * math.pi * T),
-        h_prior_data=torch.cat(priors, dim=1) if record_prior else None,
+        h_hat_all=h_hat,
+        syms_hat=detected,
+        nu_hat_hz=nu_p + slope[:, 1] / (2 * math.pi * T),
+        h_prior_data=torch.stack(priors, dim=1) if record_prior else None,
     )

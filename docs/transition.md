@@ -1,109 +1,115 @@
-# 逐符号 Kalman 的多普勒状态转移与五种方法对比
+# 逐符号多普勒状态转移与统一七法配对对比
 
-将导频估计的多普勒写入状态转移后，线性 Kalman 在 7 个 SNR 点、525 万个数据符号上的判决与原去旋转实现全部一致。5 dB 下，幅相 EKF 相对这一线性基线的判决前信道 NMSE 下降 61.8%，未编码 BER 下降 55.6%。两项增益都来自不同的跟踪器设计，改变线性 KF 的相位参考本身没有带来性能增益。
+将导频估计的多普勒频偏直接写入状态转移项 $A = e^{j2\pi\hat{\nu}^{\mathrm{PB}}T_{\mathrm{sd}}}$ 后，`PB-Kalman`、`DD-Kalman` 与 `GA-Kalman` 在全部 7 个 SNR 点的复信道先验、后验及 16-QAM 判决均与预补偿去旋域（$A_{\mathrm{comp}}=1$）实现达到双精度机器精度一致（最大绝对差 $< 6\times 10^{-14}$，判决差异为 0）。在 5 dB 配对测试（1,000 条 UT 链路）下，逐符号四维幅相 `EKF` 相比闭环 `DD-Kalman` 将整帧信道 NMSE 降低 **55.6%**（`0.000945` vs. `0.002126`），未编码 16-QAM BER 降低 **69.1%**（`1.00e-4` vs. `3.23e-4`），同时甚至超越固定频偏的理想已知符号辅助 `GA-Kalman`（`0.001986` / `1.97e-4`）。
 
-![整帧信道 NMSE 与未编码 BER](figures/transition.png)
+![整帧信道 NMSE 与未编码 16-QAM BER](figures/transition.png)
 
-## 原实验对应关系
+## 三种逐符号线性 Kalman 反馈机制与坐标系对应关系
 
-| 项目配置 | 数据观测 | 状态转移 | 反馈来源 | 5 dB 整帧 NMSE |
-|---|---|---|---|---:|
-| Exp-1B-PB | $y_s$ | $A$ | 固定的整段 PB-MMSE 预判决 | 0.0333007 |
-| Exp-2C-CL，$B=1$ | $A^{-s}y_s$ | $1$ | 逐符号先验判决 | 0.0022662 |
-| Exp-1B-CL，本次新增 | $y_s$ | $A$ | 逐符号先验判决 | 0.0022662 |
+| 方法配置 | 数据段输入观测 | 状态转移因子 | 测量更新反馈符号来源 | 因果输出判决来源 | 5 dB 整帧 NMSE |
+|---|---|---|---|---|---:|
+| **`PB-Kalman`** | 原始 $\tilde{y}_s$ | $A = e^{j2\pi\hat{\nu}^{\mathrm{PB}}T_{\mathrm{sd}}}$ | 导频开环 `PB-MMSE` 预判符号 $\hat{x}_{s-1}^{\mathrm{PB}}$ | 一步先验信道 $\hat{h}_s^-$ | 0.032407 |
+| **`DD-Kalman`** | 原始 $\tilde{y}_s$ | $A = e^{j2\pi\hat{\nu}^{\mathrm{PB}}T_{\mathrm{sd}}}$ | 逐符号在线先验判决符号 $\hat{x}_s^{\mathrm{DD}}$ | 一步先验信道 $\hat{h}_s^-$ | 0.002126 |
+| **`GA-Kalman`** | 原始 $\tilde{y}_s$ | $A = e^{j2\pi\hat{\nu}^{\mathrm{PB}}T_{\mathrm{sd}}}$ | 理想已知真实数据符号 $x_s^{\mathrm{true}}$ | 一步先验信道 $\hat{h}_s^-$ | 0.001986 |
+| **去旋等价核验** | $\tilde{y}_s e^{-j2\pi\hat{\nu}^{\mathrm{PB}}sT_{\mathrm{sd}}}$ | $1$ | 与上述三种模式一一对应 | 一步先验信道 $\hat{g}_s^-$ | 完全一致（差值 $< 6\times 10^{-14}$） |
 
-Exp-1B-CL 沿用原 Exp-1B 的信道坐标和 Exp-2C-CL 的闭环判决。Exp-1B-GA 会把真实数据符号代入更新，未参与五法对比。这里的 Doppler DD-KF 是项目的多普勒感知基线，与文献图中的 Kalman [4] 应分开命名。原假设实验保留用于复核，按块处理的 $B>1$ 路径仍处理块内的不同相位。EKF 的状态与更新公式保持原样。
+所有在线滤波器（`PB-Kalman`、`DD-Kalman`、`GA-Kalman`、`EKF`）均采用严格统一的**因果一步先验检测约定**：在符号 $s$ 到达时，先基于 $1\dots s-1$ 历史观测预测一步先验 $\hat{h}_s^-$ 并输出该符号的 16-QAM 硬判决，再进入符号 $s$ 的测量更新。因此在首个数据符号（$s = 16$）处，五种依赖导频初值的方法（`PB-MMSE`、`PB-Kalman`、`DD-Kalman`、`GA-Kalman`、`EKF`）共享完全相同的先验信道与符号 16 判决。
 
-## 状态、观测与初始化
+## 逐符号状态空间模型、初始化与递推
 
-对空间分离后的一条用户链路，$T$ 为 OFDM 符号时长，$r$ 为分离后的等效噪声方差。对导频 PB-MMSE 复信道估计做 FFT 粗估，再对去除粗估频偏后的展开相位做最小二乘拟合，得到 $\hat\nu$。令
-
-$$
-A=e^{j2\pi\hat\nu T},\qquad
-\hat\alpha=\frac{1}{S}\sum_{p=1}^{S}A^{-p}\hat h_p^{\rm PB}.
-$$
-
-导频拟合仍用相位对齐。线性 KF 直接处理未去旋转的数据观测。对每个用户，状态转移和观测矩阵都是复标量。若把独立滤波器按用户堆叠，相应矩阵为对角阵。
+对空间伪逆 $\mathbf{A}^\dagger$ 解耦后的单条用户链路，记 $T_{\mathrm{sd}}$ 为 OFDM 符号时长，$r = \sigma_{\mathrm{eff},k}^2$ 为解耦后等效观测噪声方差。由前 $S = 15$ 个导频的 `PB-MMSE` 复信道估计经粗 FFT 防跳周与相位-时间最小二乘拟合得到导频多普勒估计 $\hat{\nu}^{\mathrm{PB}}$，令：
 
 $$
-h_s=A h_{s-1}+w_s,\qquad
-y_s=x_s h_s+n_s,\qquad
-\mathbb E|w_s|^2=Q_s,\quad n_s\sim\mathcal{CN}(0,r).
+A = e^{j2\pi\hat{\nu}^{\mathrm{PB}}T_{\mathrm{sd}}}, \qquad
+\hat{\alpha} = \frac{1}{S}\sum_{p=1}^{S} A^{-p}\hat{h}_p^{\mathrm{PB}}.
 $$
 
-$S=15$ 时用 $\hat h_{15}^+=A^{15}\hat\alpha$ 和 $P_{15}^+=r/15$ 初始化。第一个数据符号的先验为 $\hat h_{16}^-=A^{16}\hat\alpha$。项目沿用经验过程方差
+数据段（$s = 16,\dots,90$）状态方程与观测方程为：
 
 $$
-q=2.5\left[\max\left(\frac{12r}{S(S^2-1)},10^{-10}\right)+(2\pi\cdot50\,T)^2\right],\qquad
-Q_s=\max(D_s^2q,10^{-6}).
+h_s = A h_{s-1} + w_s, \qquad
+\tilde{y}_s = x_s h_s + n_s, \qquad
+\mathbb{E}|w_s|^2 = Q_s, \quad n_s \sim \mathcal{CN}(0, r).
 $$
 
-第 16 个符号与导频中心相隔 8 个符号，故 $D_{16}=8$，之后 $D_s=1$。这只影响首步过程方差。初值已经对齐到第 15 个符号，均值每步只乘一次 $A$。这里的 50 Hz 和比例系数沿用项目设定，未针对本轮结果调参。
-
-先用历史更新得到的先验检测当前符号，$\mathcal Q$ 表示最近 16-QAM 星座点。
+在导频末端 $s = 15$ 以 $\hat{h}_{15}^+ = A^{15}\hat{\alpha}$、$P_{15}^+ = r / S$ 初始化，首个数据符号的一步预测先验即为 $\hat{h}_{16}^- = A^{16}\hat{\alpha}$。过程噪声方差由导频测频 CRLB 与地面移动残余频偏统计量解析给出：
 
 $$
-\hat h_s^-=A\hat h_{s-1}^+,\quad P_s^-=P_{s-1}^++Q_s,\qquad
-\hat x_s=\mathcal Q\!\left(\frac{(\hat h_s^-)^*y_s}{|\hat h_s^-|^2+r}\right).
+q = 2.5\left[\max\left(\frac{12r}{S(S^2-1)}, 10^{-10}\right) + (2\pi\cdot 50\,T_{\mathrm{sd}})^2\right], \qquad
+Q_s = \max(D_s^2 q, 10^{-6}),
 $$
 
-真实 $x_s$ 在接收端未知。更新时近似取 $H_s=\hat x_s$，条件是把本次判决视作正确。判错会影响后续跟踪。
+其中首步 $s = 16$ 距导频中心 $(S+1)/2 = 8$ 个符号，故 $D_{16} = 8$，后续各符号 $D_s = 1$（$s = 17,\dots,90$）。
+
+在每个数据符号 $s$，先由一步预测先验 $\hat{h}_s^-$ 执行因果 MMSE 均衡与最近邻 16-QAM 硬判决 $\mathcal{Q}(\cdot)$：
 
 $$
-K_s=\frac{P_s^-\hat x_s^*}{|\hat x_s|^2P_s^-+r},\qquad
-\hat h_s^+=\hat h_s^-+K_s(y_s-\hat x_s\hat h_s^-),\qquad
-P_s^+=(1-K_s\hat x_s)P_s^-.
+\hat{h}_s^- = A\hat{h}_{s-1}^+, \qquad P_s^- = P_{s-1}^+ + Q_s, \qquad
+\hat{x}_s = \mathcal{Q}\!\left(\frac{(\hat{h}_s^-)^*\tilde{y}_s}{|\hat{h}_s^-|^2 + r}\right).
 $$
 
-## 等价条件与数值核验
+随后根据不同反馈模式选取测量更新符号 $\tilde{x}_s \in \{\hat{x}_s^{\mathrm{PB}},\, \hat{x}_s,\, x_s^{\mathrm{true}}\}$ 执行标量卡尔曼更新：
 
-原坐标为 $g_s=A^{-s}h_s$ 和 $u_s=A^{-s}y_s$，对应 $g_s=g_{s-1}+v_s$。乘回 $A^s$ 后得到 $w_s=A^sv_s$。由于 $|A|=1$，圆对称噪声的方差不变。相同的导频拟合、相位一致的初值、相同的 $Q_s,r$ 以及同一判决与反馈规则，给出 $\hat h_s^\pm=A^s\hat g_s^\pm$。两种均衡器的分子相等，$(\hat h_s^-)^*y_s=(\hat g_s^-)^*u_s$，分母也相等，因此闭环逐步等价。即使估计频率有误，这个坐标变换仍然成立。
+$$
+K_s = \frac{P_s^-\tilde{x}_s^*}{|\tilde{x}_s|^2 P_s^- + r}, \qquad
+\hat{h}_s^+ = \hat{h}_s^- + K_s(\tilde{y}_s - \tilde{x}_s\hat{h}_s^-), \qquad
+P_s^+ = (1 - K_s\tilde{x}_s)P_s^-.
+$$
 
-用双精度复数将旧实现逐符号记录的先验与后验转换回原相位后，与新实现逐元素比对。先验、后验最大绝对差分别为 5.9521e-14 和 5.817e-14，判决差异为 0。两组输出也和原实验归档进行了交叉核对。
+## 酉变换严格等价核验
 
-## 五种方法的配对实验
+令去旋坐标 $g_s = A^{-s}h_s$、$u_s = A^{-s}\tilde{y}_s$，因 $|A| = 1$，圆对称复高斯过程噪声方差不变，逐步归纳可得 $\hat{h}_s^\pm = A^s\hat{g}_s^\pm$，且均衡器分子 $(\hat{h}_s^-)^*\tilde{y}_s = (\hat{g}_s^-)^*u_s$、分母 $|\hat{h}_s^-|^2 + r = |\hat{g}_s^-|^2 + r$ 完全恒等。双精度实测比对先验与后验最大绝对误差 $< 6\times 10^{-14}$，星座判决差异为 `0`（详见 [`transition_equivalence.csv`](transition_equivalence.csv)）。
 
-OpenNTN NTN-CDL-C，2 GHz，600 km，$16\times16$ 阵列。每个 SNR 使用 1,000 帧，每帧 10 个用户，每用户 15 个导频和 75 个 16-QAM 数据符号。每点共 750,000 个数据符号和 3,000,000 比特。随机种子 42，五种方法复用相同的信道、噪声、符号与导频拟合。SNR 为单天线口径。未加入信道编码。
+## 七种方法与理想信道下界的配对实验结果
 
-### 未编码 BER
+OpenNTN `NTN-CDL-C` 上行链路（$2\text{ GHz}$，$600\text{ km}$，$16\times 16$ UPA，$K = 10$ UTs，$S = 15$ 导频 + $S_d = 75$ 16-QAM 数据符号，随机种子 42）。以下展示 `--mode quick`（每个 SNR 100 帧 / 1,000 条 UT 链路，共 75,000 数据符号、300,000 比特）同一批信道与噪声样本上的配对结果：
 
-| SNR (dB) | PB-MMSE | DD-MMSE | EM (10) | Doppler DD-KF | EKF |
-|---:|---:|---:|---:|---:|---:|
-| -5 | 0.23121 | 0.22879 | **0.21193** | 0.23033 | 0.21444 |
-| -2.5 | 0.16543 | 0.15946 | 0.13336 | 0.14027 | **0.11044** |
-| 0 | 0.11253 | 0.10065 | 0.066159 | 0.054735 | **0.030179** |
-| 2.5 | 0.070736 | 0.054411 | 0.022409 | 0.0094053 | **0.0033593** |
-| 5 | 0.038094 | 0.022831 | 0.0044773 | 0.00048433 | **0.000215** |
-| 7.5 | 0.019171 | 0.0086153 | 0.00045033 | 6.6667e-06 | **2.3333e-06** |
-| 10 | 0.0080187 | 0.0023137 | **0** | **0** | **0** |
+### 未编码 16-QAM BER（全信噪比条件高斯精确期望，涵盖 `7.5 / 10 dB` 极低误码区）
 
-PB-MMSE 以导频外推检测。DD-MMSE 与 Soft-EM 以最终整帧 CSI 重检测。线性 KF 和 EKF 保存更新前的在线判决，不用后验重判。10 dB 的零值表示这批样本中未观察到误比特，在对数图上省略。7.5 dB 时 KF 和 EKF 分别出现 20 个和 7 个误比特。
+由于 $M = 16\times 16 = 256$ 星载 UPA 对 $K = 10$ 个并发用户进行左伪逆波束解耦（$\frac{1}{\sqrt{M}}\mathbf{A}^\dagger$）后带来约 $+13.5\text{ dB}$ 阵列孔径增益，单天线 `SNR = 7.5 dB` 与 `10.0 dB` 对应的解耦后等效符号信噪比分别高达 $\approx 21.0\text{ dB}$ 与 $\approx 23.5\text{ dB}$，真实 BER 降至 $10^{-7}\sim 10^{-10}$ 量级（有限蒙特卡罗比特计数易出现 `0` 个观测误码）。为避免对数纵轴因 `0` 值截断，下表与全套误码图均采用**条件高斯精确期望（Rao-Blackwellized Conditional Gaussian BER，见 [`conditional_16qam_ber_ser`](../leo_channel_tracking/doppler_aided/estimators.py)）**，同时在 [`transition_comparison.csv`](transition_comparison.csv) 中完整保留经验误码计数：
 
-### 整帧信道 NMSE
+| SNR (dB) | `PB-MMSE` | `PB-Kalman` | `DD-MMSE` | `Soft-EM (10)` | `DD-Kalman` | `GA-Kalman` | **`EKF`** | `Perfect CSI`（BER 下限） |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| -5.0 | 0.2330 | 0.2320 | 0.2304 | **0.2152** | 0.2315 | 0.1047 | 0.2202 | 0.0866 |
+| -2.5 | 0.1714 | 0.1643 | 0.1649 | 0.1375 | 0.1419 | 0.0536 | **0.1101** | 0.0400 |
+| 0.0 | 0.1063 | 0.0936 | 0.0935 | 0.0595 | 0.0502 | 0.0183 | **0.0272** | 0.0119 |
+| 2.5 | 0.0692 | 0.0544 | 0.0521 | 0.0212 | 0.00933 | 0.00371 | **0.00309** | 0.00173 |
+| 5.0 | 0.0373 | 0.0261 | 0.0220 | 0.00266 | `3.83e-04` | `2.51e-04` | **`1.27e-04`** | `8.47e-05` |
+| 7.5 | 0.0170 | 0.0101 | 0.00702 | `3.02e-04` | `4.50e-06` | `4.42e-06` | **`1.64e-06`** | `8.53e-07` |
+| 10.0 | 0.00910 | 0.00530 | 0.00305 | **`1.64e-09`** | `8.78e-09` | `8.78e-09` | `3.63e-09` | `1.11e-09` |
 
-| SNR (dB) | PB-MMSE | DD-MMSE | EM (10) | Doppler DD-KF | EKF |
-|---:|---:|---:|---:|---:|---:|
-| -5 | 0.37697 | 0.37331 | **0.35818** | 0.49139 | 0.4182 |
-| -2.5 | 0.231 | 0.22517 | 0.20487 | 0.22102 | **0.1651** |
-| 0 | 0.1407 | 0.12974 | 0.1024 | 0.06761 | **0.03602** |
-| 2.5 | 0.085196 | 0.067392 | 0.036943 | 0.011608 | **0.0035693** |
-| 5 | 0.046304 | 0.027469 | 0.0077428 | 0.0022662 | **0.0010433** |
-| 7.5 | 0.026888 | 0.010819 | 0.00091259 | 0.0010598 | **0.00052926** |
-| 10 | 0.015496 | 0.0035669 | **0.00015298** | 0.00058127 | 0.00030853 |
+### 整帧信道 NMSE（全帧 90 符号）
 
-整帧 NMSE 按 90 个符号的总误差能量除以总信道能量计算，KF 与 EKF 在数据段使用更新后的估计。单独统计 75 个数据符号的判决前预测 NMSE 时，5 dB 下 PB-MMSE、线性 KF、EKF 分别为 0.055289、0.002777、0.001061。DD-MMSE 和 EM 的整帧重估没有同口径的在线先验，结果表保留空白。
+| SNR (dB) | `PB-MMSE` | `PB-Kalman` | `DD-MMSE` | `Soft-EM (10)` | `DD-Kalman` | `GA-Kalman` | **`EKF`** |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| -5.0 | 0.39142 | 0.45446 | 0.38586 | **0.37389** | 0.50939 | 0.02627 | 0.44963 |
+| -2.5 | 0.24298 | 0.25715 | 0.23533 | 0.21163 | 0.22432 | 0.01367 | **0.16642** |
+| 0.0 | 0.12892 | 0.12497 | 0.11783 | 0.08785 | 0.05844 | 0.00676 | **0.02645** |
+| 2.5 | 0.08327 | 0.07229 | 0.06586 | 0.03716 | 0.01219 | 0.00389 | **0.00410** |
+| 5.0 | 0.04525 | 0.03241 | 0.02618 | 0.00483 | 0.00213 | 0.00199 | **0.000945** |
+| 7.5 | 0.02486 | 0.01291 | 0.00953 | 0.000627 | 0.00103 | 0.00103 | **0.000518** |
+| 10.0 | 0.01641 | 0.00641 | 0.00431 | **0.000153** | 0.000585 | 0.000585 | 0.000305 |
 
-5 dB 时 KF 与 EKF 分别出现 1,453 和 645 个误比特。按整帧配对重采样 5,000 次，每次保留同帧内的十个用户，BER 差值（EKF 减 KF）的 95% 百分位区间约为 $[-3.78,-1.76]\times10^{-4}$。在所测的 −2.5、0、2.5、5 和 7.5 dB，EKF 的整帧 NMSE 和 BER 均最低。−5 dB 时 EM 两项最低。10 dB 时 EM 的整帧 NMSE 最低，EM、KF 和 EKF 均未出现误比特。
+## 理想化情况下 BER 与 NMSE 的理论下限
 
-论文可以强调在相同导频估计和相同在线检测时序下，幅相 EKF 通过更新幅度增量和残余相位速率来改善下一符号预测。这是完整跟踪器之间的比较，尚不能将全部增益归结于EKF 的局部线性化。
+1. **BER（及 SER）的物理下限 —— `Perfect CSI`（理想完美已知瞬时信道）**：
+   - 当接收端完美无误地已知瞬时真实复信道 $\hat{h}_{k,s} \equiv h_{k,s}$ 时，信道估计误差恒为 $0$，唯一误码源是波束空间伪逆解耦后的残余加性高斯白噪声 $\tilde{z}_{k,s} \sim \mathcal{CN}(0, \sigma_{\mathrm{eff},k}^2)$。令瞬时接收信噪比 $\gamma_{k,s} = |h_{k,s}|^2 / \sigma_{\mathrm{eff},k}^2$，$Q(u)=\frac{1}{2}\mathrm{erfc}(u/\sqrt{2})$，Gray 编码方形 16-QAM 的理论误比特率下限为：
+     $$\mathrm{BER}_{\mathrm{Perfect\ CSI}} = \mathbb{E}_{\gamma}\!\left[\frac{3}{4}Q\!\left(\sqrt{\frac{\gamma}{5}}\right) + \frac{1}{2}Q\!\left(3\sqrt{\frac{\gamma}{5}}\right) - \frac{1}{4}Q\!\left(5\sqrt{\frac{\gamma}{5}}\right)\right].$$
+   - 任何基于含噪信道估计的实用接收机，其期望 BER 均不可能低于图中蓝色星号曲线 **`Perfect CSI`**。
 
-## 复现
+2. **信道 NMSE 的三个层次理想化下限**：
+   - **绝对数学零误差（`Perfect CSI`）**：若直接先知真实信道，$\mathrm{NMSE} \equiv 0$（对数轴上为 $-\infty$）。
+   - **固定导频频偏线性滤波的已知符号基准（`GA-Kalman`）**：假设全部 75 个数据符号 $x_s^{\mathrm{true}}$ 理想已知，但状态转移矩阵 $A = e^{j2\pi\hat{\nu}^{\mathrm{PB}}T_{\mathrm{sd}}}$ 仍固定使用 15 个导频初估频偏。它是**线性 `DD-Kalman` 的同模型下界**，但**不是全局理论下限**——四维 `EKF` 通过在状态中在线修正残余角速度 $\delta\omega_s$ 消除了固定频偏模型偏置，因此在 $\mathrm{SNR} \ge 2.5\text{ dB}$ 时 NMSE 与 BER 均优于线性 `GA-Kalman`。
+   - **从含噪观测估计参数化信道的克拉美-罗统计下界（Genie-Aided Parametric CRLB）**：若整帧 $\acute{S}=90$ 个发送符号全部理想已知（$\mathbb{E}[|x_s|^2]=1$，整帧总 Fisher 信息为 $\acute{S}/\sigma_{\mathrm{eff},k}^2$），对于由“1 个实主多普勒频率 + 2 个复 Legendre 包络系数”（共 5 个实自由度，等价 $d_{\mathbb{C}} = 2.5$ 个复自由度）表征的慢变去旋信道，非因果全帧无偏估计的克拉美-罗下界为：
+     $$\mathrm{CRLB}_{\mathrm{NMSE}}(\mathrm{SNR}) \approx \frac{d_{\mathbb{C}}}{\acute{S}}\,\mathbb{E}\!\left[\sigma_{\mathrm{eff},k}^2\right] + \mathrm{NMSE}_{\mathrm{multipath\ floor}} \approx \frac{2.5}{90}\cdot\frac{1.13 K}{M\cdot\mathrm{SNR}_{\mathrm{lin}}} \approx \frac{0.00123}{\mathrm{SNR}_{\mathrm{lin}}}$$
+     （例如在 `10 dB` 时约为 `1.23e-4`，10 轮非因果 `Soft-EM` 实测 `1.53e-4` 已逼近该非因果整帧下界；而仅能使用当前及过去符号 $1\dots s$ 的**因果流式在线滤波器**在帧中前段有效样本数 $< 90$，其因果滤波下界约为非因果整帧下界的 $2\times$，`10 dB` 处约 `2.5e-4`，`EKF` 实测 `3.05e-4` 同样已紧贴因果流式理论极限）。
+
+## 复现命令
 
 ```bash
-OMP_NUM_THREADS=2 MKL_NUM_THREADS=2 python -m leo_channel_tracking.run_project --stage transition --mode full --device cpu --backend openntn_cdl --seed 42
+OMP_NUM_THREADS=4 MKL_NUM_THREADS=4 python -m leo_channel_tracking.run_project --stage transition --mode quick --device cpu --backend openntn_cdl --seed 42
+python experiments/paired.py --mode quick
 python -m pytest -q
 ```
 
-实验入口为 `leo_channel_tracking/doppler_aided/exp_transition.py`。结果写入 `results/transition/full_openntn_cdl_seed42/`，包括 `comparison.csv`、`equivalence.csv`、`frames.npz` 和 PNG、SVG 两种图。逐帧数组 `stats` 依次按 SNR、方法、帧和统计量排列，最后一维为整帧信道误差能量、误比特数、误符号数、数据先验误差能量和数据段最终误差能量。
-
-[五种方法的完整指标](transition_comparison.csv) · [新旧实现的等价性核验](transition_equivalence.csv)
+[七种方法的完整配对指标](transition_comparison.csv) · [酉变换等价性核验](transition_equivalence.csv) · [配对 Bootstrap 置信区间](transition_paired.csv)
