@@ -1,6 +1,6 @@
 """Full Reproduction of Paper 2 (Darya & Abdallah, IEEE WCL 2026) on OpenNTN + Sionna 2.
 
-Reproduces Fig. 1(a), Fig. 1(b), Fig. 1(c), runtime benchmarks, and the BB-Kalman (B>=1)
+Reproduces Fig. 1(a), Fig. 1(b), Fig. 1(c), runtime benchmarks, and the SB/BB-Kalman (B=1,3)
 comparison interface + downstream 16-QAM SER evaluation using OpenNTN 3GPP TR 38.811
 NTN-CDL-C + Sionna 2 OFDM/16-QAM.
 
@@ -106,14 +106,14 @@ def run_reproduction(
     nmse_kf1 = np.zeros(n_snr)
     nmse_ga1 = np.zeros(n_snr)
     nmse_bb = {B: np.zeros(n_snr) for B in cfg.kalman_block_sizes}
-    nmse_kf_da = {B: np.zeros(n_snr) for B in (1, 2, 3, 5)}  # Paper-2 Eqs. (6)-(12) compensated Kalman
+    nmse_kf_da = {B: np.zeros(n_snr) for B in cfg.kalman_block_sizes}  # Paper-2 Eqs. (6)-(12) pilot fit for Doppler-aware KF
 
     mae_pb = np.zeros(n_snr)
     mae_dd = np.zeros(n_snr)
     mae_em = np.zeros(n_snr)
     mae_cb = np.zeros(n_snr)
     mae_esp = np.zeros(n_snr)
-    mae_kf_da = {B: np.zeros(n_snr) for B in (1, 3, 5)}
+    mae_kf_da = {B: np.zeros(n_snr) for B in cfg.kalman_block_sizes}
 
     ser_perf = np.zeros(n_snr)
     ser_pb = np.zeros(n_snr)
@@ -201,7 +201,7 @@ def run_reproduction(
                     t_bb3_ms += (time.perf_counter() - t0) * 1e3 / batch_size
                 nmse_bb[B][s_idx] += compute_nmse(h_ref, res_b.h_hat_all) / num_batches
 
-            # Paper 2 Eqs. (6)-(12) Doppler-Compensated SB/BB-Kalman (B=1,2,3,5)
+            # Paper 2 Eqs. (6)-(12) Doppler-aware SB/BB-Kalman (B=1,3)
             res_da_map = {}
             for B in nmse_kf_da:
                 res_da = kalman_beamspace_tracker(
@@ -259,7 +259,7 @@ def run_reproduction(
 
         print(
             f"  SNR={snr_db:5.1f} dB | NMSE: KF1={nmse_kf1[s_idx]:.4f}, PB={nmse_pb[s_idx]:.4f}, "
-            f"P2-KF(B=1/3/5)={nmse_kf_da[1][s_idx]:.4f}/{nmse_kf_da[3][s_idx]:.4f}/{nmse_kf_da[5][s_idx]:.4f}, "
+            f"P2-KF(B=1/3)={nmse_kf_da[1][s_idx]:.4f}/{nmse_kf_da[3][s_idx]:.4f}, "
             f"DD={nmse_dd[s_idx]:.4f}, EM={nmse_em[s_idx]:.4f} | "
             f"MAE(Hz): PB={mae_pb[s_idx]:5.1f}, P2-KF1={mae_kf_da[1][s_idx]:4.1f}, "
             f"DD={mae_dd[s_idx]:5.1f}, EM={mae_em[s_idx]:4.1f}"
@@ -339,31 +339,27 @@ def run_reproduction(
     plt.close(fig)
 
     # =========================================================================
-    # Figure 2: LS-Compensated vs. Uncompensated SB/BB-Kalman (B>=1) & 16-QAM SER
+    # Figure 2: Doppler-aware vs. Uncompensated SB/BB-Kalman (B=1,3) & 16-QAM SER
     # Strictly vivid color palette — NO black or grey lines!
     # =========================================================================
     fig2, axes = plt.subplots(1, 2, figsize=(13.6, 5.2), dpi=180)
 
-    # Panel (a): Uncompensated vs. Phase-Time LS Compensated SB/BB-Kalman vs. DD-MMSE / EM
+    # Panel (a): Uncompensated vs. Phase-Time LS Doppler-aware SB/BB-Kalman vs. DD-MMSE / EM
     axes[0].semilogy(snr_arr, nmse_bb[1], color="#a65628", ls="--", marker="x", lw=1.9, ms=5.5,
                      label="Uncomp. SB-Kalman (B=1)")
-    axes[0].semilogy(snr_arr, nmse_bb[2], color="#d62728", ls=":", marker="v", lw=1.9, ms=5.5,
-                     label="Uncomp. BB-Kalman (B=2)")
+    axes[0].semilogy(snr_arr, nmse_bb[3], color="#d62728", ls=":", marker="v", lw=1.9, ms=5.5,
+                     label="Uncomp. BB-Kalman (B=3)")
     axes[0].semilogy(snr_arr, nmse_pb, color="#d4a017", ls="-.", marker="^", lw=2.0, ms=5.2,
                      label="PB-MMSE + Phase-Time LS")
     axes[0].semilogy(snr_arr, nmse_kf_da[1], color="#00a8b5", ls="-", marker="d", lw=2.2, ms=5.5,
-                     label="LS-Comp. SB-Kalman (B=1)")
-    axes[0].semilogy(snr_arr, nmse_kf_da[2], color="#9467bd", ls="--", marker="o", lw=2.0, ms=5.0,
-                     label="LS-Comp. BB-Kalman (B=2)")
+                     label="Doppler DD-KF (B=1)")
     axes[0].semilogy(snr_arr, nmse_kf_da[3], color="#2ca02c", ls="-.", marker="^", lw=2.1, ms=5.2,
                      label="LS-Comp. BB-Kalman (B=3)")
-    axes[0].semilogy(snr_arr, nmse_kf_da[5], color="#ff7f0e", ls=":", marker="p", lw=2.1, ms=5.5,
-                     label="LS-Comp. BB-Kalman (B=5)")
     axes[0].semilogy(snr_arr, nmse_dd, color="#1f77b4", ls="-", marker="o", lw=2.0, ms=5.2,
                      label="DD-MMSE + Legendre")
     axes[0].semilogy(snr_arr, nmse_em, color="#e31a8c", ls="-", marker="s", lw=2.4, ms=5.6,
                      label="Soft-Decision EM + Legendre")
-    axes[0].set_title("(a) Uplink Phase-Time LS Doppler-Compensated SB/BB-Kalman (B>=1)")
+    axes[0].set_title("(a) Uplink Phase-Time LS Doppler-aware SB/BB-Kalman (B=1,3)")
     axes[0].set_xlabel("SNR (dB)")
     axes[0].set_ylabel("Channel NMSE")
     axes[0].set_ylim(1e-4, 1.5)
@@ -378,7 +374,7 @@ def run_reproduction(
     axes[1].semilogy(snr_arr, np.clip(ser_pb, 1e-6, 1.0), color="#d4a017", ls="-.", marker="^", lw=1.9, ms=5.5,
                      label="PB-MMSE + Phase-Time LS")
     axes[1].semilogy(snr_arr, np.clip(ser_kf_da1, 1e-6, 1.0), color="#00a8b5", ls="-", marker="d", lw=2.1, ms=5.4,
-                     label="LS-Comp. SB-Kalman (B=1)")
+                     label="Doppler DD-KF (B=1)")
     axes[1].semilogy(snr_arr, np.clip(ser_kf_da3, 1e-6, 1.0), color="#2ca02c", ls="--", marker="^", lw=2.0, ms=5.2,
                      label="LS-Comp. BB-Kalman (B=3)")
     axes[1].semilogy(snr_arr, np.clip(ser_dd, 1e-6, 1.0), color="#1f77b4", ls="-", marker="o", lw=2.1, ms=5.4,
@@ -403,7 +399,7 @@ def run_reproduction(
     )
 
     fig2.suptitle(
-        "Uplink Doppler-Compensated SB/BB-Kalman (B>=1) vs. Data-Aided Estimators & 16-QAM SER",
+        "Uplink Doppler-aware SB/BB-Kalman (B=1,3) vs. Data-Aided Estimators & 16-QAM SER",
         fontsize=11.4, fontweight="bold", y=0.985,
     )
     plt.tight_layout(rect=[0.0, 0.0, 1.0, 0.94])
@@ -414,21 +410,21 @@ def run_reproduction(
     # Save CSV, Markdown Summary & NPZ
     # =========================================================================
     csv_lines = [
-        "snr_db,nmse_uncomp_sb_b1,nmse_pb_ls,nmse_comp_sb_b1,nmse_comp_bb_b3,nmse_comp_bb_b5,"
-        "nmse_dd_legendre,nmse_em_legendre,nmse_ga_kalman,nmse_uncomp_bb_b2,"
+        "snr_db,nmse_uncomp_sb_b1,nmse_pb_ls,nmse_comp_sb_b1,nmse_comp_bb_b3,"
+        "nmse_dd_legendre,nmse_em_legendre,nmse_ga_kalman,nmse_uncomp_bb_b3,"
         "mae_esprit_hz,mae_pb_ls_hz,mae_cb_hz,mae_comp_sb_b1_hz,mae_dd_hz,mae_em_hz,"
         "ser_perf,ser_uncomp_sb_b1,ser_pb_ls,ser_comp_sb_b1,ser_comp_bb_b3,ser_dd,ser_em"
     ]
     md_lines = [
         f"# Beamspace Channel & Doppler Estimation Summary (`{cfg.channel_backend}`, {total_links} UT links/SNR, {device})\n",
-        "| SNR (dB) | Uncomp. SB ($B=1$) | PB-MMSE + LS | **LS-Comp. SB ($B=1$)** | **LS-Comp. BB ($B=3$)** | **LS-Comp. BB ($B=5$)** | DD-MMSE + Leg. | **EM + Leg. (10 it)** | LS MAE (Hz) | Comp-SB MAE (Hz) | EM MAE (Hz) | Comp-SB SER | EM SER |",
-        "|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+        "| SNR (dB) | Uncomp. SB ($B=1$) | PB-MMSE + LS | **Doppler DD-KF ($B=1$)** | **LS-Comp. BB ($B=3$)** | DD-MMSE + Leg. | **EM + Leg. (10 it)** | LS MAE (Hz) | Doppler DD-KF MAE (Hz) | EM MAE (Hz) | Doppler DD-KF SER | EM SER |",
+        "|" + "---:|" * 12,
     ]
     for i, s_db in enumerate(snr_list):
         csv_lines.append(
             f"{s_db:.1f},{nmse_kf1[i]:.6f},{nmse_pb[i]:.6f},"
-            f"{nmse_kf_da[1][i]:.6f},{nmse_kf_da[3][i]:.6f},{nmse_kf_da[5][i]:.6f},"
-            f"{nmse_dd[i]:.6f},{nmse_em[i]:.6f},{nmse_ga1[i]:.6f},{nmse_bb[2][i]:.6f},"
+            f"{nmse_kf_da[1][i]:.6f},{nmse_kf_da[3][i]:.6f},"
+            f"{nmse_dd[i]:.6f},{nmse_em[i]:.6f},{nmse_ga1[i]:.6f},{nmse_bb[3][i]:.6f},"
             f"{mae_esp[i]:.2f},{mae_pb[i]:.2f},{mae_cb[i]:.2f},{mae_kf_da[1][i]:.2f},"
             f"{mae_dd[i]:.2f},{mae_em[i]:.2f},"
             f"{ser_perf[i]:.6f},{ser_kf1[i]:.6f},{ser_pb[i]:.6f},"
@@ -436,7 +432,7 @@ def run_reproduction(
         )
         md_lines.append(
             f"| {s_db:4.1f} | {nmse_kf1[i]:.4f} | {nmse_pb[i]:.4f} | "
-            f"**{nmse_kf_da[1][i]:.4f}** | **{nmse_kf_da[3][i]:.4f}** | **{nmse_kf_da[5][i]:.4f}** | "
+            f"**{nmse_kf_da[1][i]:.4f}** | **{nmse_kf_da[3][i]:.4f}** | "
             f"{nmse_dd[i]:.4f} | **{nmse_em[i]:.4f}** | "
             f"{mae_pb[i]:.1f} | {mae_kf_da[1][i]:.1f} | **{mae_em[i]:.1f}** | "
             f"{ser_kf_da1[i]:.2e} | {ser_em[i]:.2e} |"
@@ -505,11 +501,9 @@ def plot_paper2_linear_figures(
     mae_em = np.asarray(res["mae_em_hz"], dtype=float)
 
     nmse_bb1 = np.asarray(res["nmse_bb_B1"], dtype=float)
-    nmse_bb2 = np.asarray(res["nmse_bb_B2"], dtype=float)
+    nmse_bb3 = np.asarray(res["nmse_bb_B3"], dtype=float)
     nmse_kf_da1 = np.asarray(res["nmse_kf_da_B1"], dtype=float)
-    nmse_kf_da2 = np.asarray(res["nmse_kf_da_B2"], dtype=float)
     nmse_kf_da3 = np.asarray(res["nmse_kf_da_B3"], dtype=float)
-    nmse_kf_da5 = np.asarray(res["nmse_kf_da_B5"], dtype=float)
 
     ser_perf = np.asarray(res["ser_perfect"], dtype=float)
     ser_kf1 = np.asarray(res["ser_kalman_b1"], dtype=float)
@@ -625,37 +619,33 @@ def plot_paper2_linear_figures(
     plt.close(fig)
 
     # =========================================================================
-    # Companion Figure 2 (Linear Y-Axis): SB/BB-Kalman (B>=1) & 16-QAM SER
+    # Companion Figure 2 (Linear Y-Axis): SB/BB-Kalman (B=1,3) & 16-QAM SER
     # =========================================================================
     fig2, axes = plt.subplots(1, 2, figsize=(13.6, 5.5), dpi=180)
 
     # Panel (a): Channel NMSE vs. SNR (Linear Y-Axis)
     axes[0].plot(snr_arr, nmse_bb1, color="#a65628", ls="--", marker="x", lw=1.9, ms=5.5,
                  label="Uncomp. SB-Kalman (B=1)")
-    axes[0].plot(snr_arr, nmse_bb2, color="#d62728", ls=":", marker="v", lw=1.9, ms=5.5,
-                 label="Uncomp. BB-Kalman (B=2)")
+    axes[0].plot(snr_arr, nmse_bb3, color="#d62728", ls=":", marker="v", lw=1.9, ms=5.5,
+                 label="Uncomp. BB-Kalman (B=3)")
     axes[0].plot(snr_arr, nmse_pb, color="#d4a017", ls="-.", marker="^", lw=2.0, ms=5.2,
                  label="PB-MMSE + Phase-Time LS")
     axes[0].plot(snr_arr, nmse_kf_da1, color="#00a8b5", ls="-", marker="d", lw=2.2, ms=5.5,
-                 label="LS-Comp. SB-Kalman (B=1)")
-    axes[0].plot(snr_arr, nmse_kf_da2, color="#9467bd", ls="--", marker="o", lw=2.0, ms=5.0,
-                 label="LS-Comp. BB-Kalman (B=2)")
+                 label="Doppler DD-KF (B=1)")
     axes[0].plot(snr_arr, nmse_kf_da3, color="#2ca02c", ls="-.", marker="^", lw=2.1, ms=5.2,
                  label="LS-Comp. BB-Kalman (B=3)")
-    axes[0].plot(snr_arr, nmse_kf_da5, color="#ff7f0e", ls=":", marker="p", lw=2.1, ms=5.5,
-                 label="LS-Comp. BB-Kalman (B=5)")
     axes[0].plot(snr_arr, nmse_dd, color="#1f77b4", ls="-", marker="o", lw=2.0, ms=5.2,
                  label="DD-MMSE + Legendre")
     axes[0].plot(snr_arr, nmse_em, color="#e31a8c", ls="-", marker="s", lw=2.4, ms=5.6,
                  label="Soft-Decision EM + Legendre")
-    axes[0].set_title("(a) Uplink Phase-Time LS Doppler-Compensated SB/BB-Kalman (Linear Y-Axis)")
+    axes[0].set_title("(a) Uplink Phase-Time LS Doppler-aware SB/BB-Kalman (Linear Y-Axis)")
     axes[0].set_xlabel("SNR (dB)")
     axes[0].set_ylabel("Channel NMSE (Linear Scale)")
     axes[0].set_ylim(-0.025, 1.12)
     axes[0].grid(True, which="major", linestyle="--", alpha=0.45)
     axes[0].legend(fontsize=6.8, loc="upper right", ncol=2, columnspacing=0.9, handlelength=2.1)
 
-    # Linear zoomed inset in Panel (a) placed cleanly between Uncomp. B=2 (y>=0.665) and lower curves
+    # Linear zoomed inset in Panel (a) placed cleanly between Uncomp. B=3 (y>=0.665) and lower curves
     ax2a_in = axes[0].inset_axes([0.45, 0.22, 0.51, 0.32])
     mask_0 = snr_arr >= 0.0
     ax2a_in.plot(snr_arr[mask_0], nmse_bb1[mask_0], color="#a65628", ls="--", marker="x", lw=1.5, ms=4.0)
@@ -664,10 +654,9 @@ def plot_paper2_linear_figures(
     ax2a_in.plot(snr_arr[mask_0], nmse_em[mask_0], color="#e31a8c", ls="-", marker="s", lw=1.9, ms=4.2)
     ax2a_in.plot(snr_arr[mask_0], nmse_kf_da1[mask_0], color="#00a8b5", ls="-", marker="d", lw=1.7, ms=4.0)
     ax2a_in.plot(snr_arr[mask_0], nmse_kf_da3[mask_0], color="#2ca02c", ls="-.", marker="^", lw=1.7, ms=3.9)
-    ax2a_in.plot(snr_arr[mask_0], nmse_kf_da5[mask_0], color="#ff7f0e", ls=":", marker="p", lw=1.7, ms=4.0)
     ax2a_in.set_ylim(-0.005, 0.215)
     ax2a_in.set_xticks([0.0, 2.5, 5.0, 7.5, 10.0])
-    ax2a_in.set_title("Linear Zoom (0–10 dB, Excl. Uncomp. B=2)", fontsize=7.4, pad=2.0)
+    ax2a_in.set_title("Linear Zoom (0–10 dB, Excl. Uncomp. B=3)", fontsize=7.4, pad=2.0)
     ax2a_in.tick_params(labelsize=6.9)
     ax2a_in.grid(True, linestyle=":", alpha=0.5)
 
@@ -679,7 +668,7 @@ def plot_paper2_linear_figures(
     axes[1].plot(snr_arr, ser_pb, color="#d4a017", ls="-.", marker="^", lw=1.9, ms=5.5,
                  label="PB-MMSE + Phase-Time LS")
     axes[1].plot(snr_arr, ser_kf_da1, color="#00a8b5", ls="-", marker="d", lw=2.1, ms=5.4,
-                 label="LS-Comp. SB-Kalman (B=1)")
+                 label="Doppler DD-KF (B=1)")
     axes[1].plot(snr_arr, ser_kf_da3, color="#2ca02c", ls="--", marker="^", lw=2.0, ms=5.2,
                  label="LS-Comp. BB-Kalman (B=3)")
     axes[1].plot(snr_arr, ser_dd, color="#1f77b4", ls="-", marker="o", lw=2.1, ms=5.4,
@@ -704,7 +693,7 @@ def plot_paper2_linear_figures(
     )
 
     fig2.suptitle(
-        "Uplink Doppler-Compensated SB/BB-Kalman (B>=1) vs. Data-Aided Estimators & 16-QAM SER — Linear Y-Axis View",
+        "Uplink Doppler-aware SB/BB-Kalman (B=1,3) vs. Data-Aided Estimators & 16-QAM SER — Linear Y-Axis View",
         fontsize=11.3, fontweight="bold", y=0.985,
     )
     plt.tight_layout(rect=[0.0, 0.0, 1.0, 0.94])

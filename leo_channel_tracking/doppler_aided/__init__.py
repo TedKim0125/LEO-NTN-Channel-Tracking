@@ -2,6 +2,7 @@
 
 from .config import Paper2Config
 from .openntn_channel import OpenNTNPaper2Channel, Paper2Batch, generate_zadoff_chu_pilots
+from .residual_doppler import amplitude_phase_ekf
 from .estimators import (
     EstimatorResult,
     Paper2Estimators,
@@ -26,4 +27,5 @@ __all__ = [
     "estimate_doppler_cb",
     "estimate_doppler_esprit",
     "kalman_beamspace_tracker",
+    "amplitude_phase_ekf",
 ]

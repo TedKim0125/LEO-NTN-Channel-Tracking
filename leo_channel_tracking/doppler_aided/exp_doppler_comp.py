@@ -108,11 +108,10 @@ def run_doppler_compensation_experiment(
     mae_em = np.zeros(n_snr)
 
     nmse_uncomp_sb = np.zeros(n_snr)
-    nmse_uncomp_bb2 = np.zeros(n_snr)
+    nmse_uncomp_bb3 = np.zeros(n_snr)
     nmse_ls_pred = np.zeros(n_snr)
     nmse_comp_sb = np.zeros(n_snr)
     nmse_comp_bb3 = np.zeros(n_snr)
-    nmse_comp_bb5 = np.zeros(n_snr)
     nmse_dd = np.zeros(n_snr)
     nmse_em = np.zeros(n_snr)
 
@@ -124,7 +123,7 @@ def run_doppler_compensation_experiment(
     sample_link_data = None
 
     # Runtime accumulators at SNR = 5.0 dB (ms per 10-UT frame)
-    timings = {k: 0.0 for k in ("ls", "uncomp_sb", "comp_sb", "comp_bb3", "comp_bb5", "dd", "em1")}
+    timings = {k: 0.0 for k in ("ls", "uncomp_sb", "comp_sb", "comp_bb3", "dd", "em1")}
     t_cnt = 0
 
     for s_idx, snr_db in enumerate(snr_list):
@@ -148,7 +147,7 @@ def run_doppler_compensation_experiment(
             if is_ref_snr:
                 timings["ls"] += (time.perf_counter() - t0) * 1e3 / batch_size
 
-            # 2) Uncompensated SB-Kalman (B=1) & BB-Kalman (B=2)
+            # 2) Uncompensated SB-Kalman (B=1) & BB-Kalman (B=3)
             _sync(device)
             t0 = time.perf_counter()
             res_u1 = kalman_beamspace_tracker(
@@ -158,11 +157,11 @@ def run_doppler_compensation_experiment(
             if is_ref_snr:
                 timings["uncomp_sb"] += (time.perf_counter() - t0) * 1e3 / batch_size
 
-            res_u2 = kalman_beamspace_tracker(
-                yf, xp, xd, st1, s2f, ch.xi_16qam, T_sd, block_size=2, doppler_aided_a=False
+            res_u3 = kalman_beamspace_tracker(
+                yf, xp, xd, st1, s2f, ch.xi_16qam, T_sd, block_size=3, doppler_aided_a=False
             )
 
-            # 3) LS-Compensated SB-Kalman (B=1) & BB-Kalman (B=3, 5)
+            # 3) Doppler in A (B=1) and derotated observations (B=3)
             _sync(device)
             t0 = time.perf_counter()
             res_c1 = kalman_beamspace_tracker(
@@ -180,15 +179,6 @@ def run_doppler_compensation_experiment(
             _sync(device)
             if is_ref_snr:
                 timings["comp_bb3"] += (time.perf_counter() - t0) * 1e3 / batch_size
-
-            _sync(device)
-            t0 = time.perf_counter()
-            res_c5 = kalman_beamspace_tracker(
-                yf, xp, xd, st1, s2f, ch.xi_16qam, T_sd, block_size=5, doppler_aided_a=True
-            )
-            _sync(device)
-            if is_ref_snr:
-                timings["comp_bb5"] += (time.perf_counter() - t0) * 1e3 / batch_size
 
             # 4) DD-MMSE + Legendre & Soft-Decision EM + Legendre
             _sync(device)
@@ -219,11 +209,10 @@ def run_doppler_compensation_experiment(
             mae_em[s_idx] += compute_doppler_mae(nu_ref, res_em.nu_hat_hz, T_sd) / num_batches
 
             nmse_uncomp_sb[s_idx] += compute_nmse(h_ref, res_u1.h_hat_all) / num_batches
-            nmse_uncomp_bb2[s_idx] += compute_nmse(h_ref, res_u2.h_hat_all) / num_batches
+            nmse_uncomp_bb3[s_idx] += compute_nmse(h_ref, res_u3.h_hat_all) / num_batches
             nmse_ls_pred[s_idx] += compute_nmse(h_ref, st1.h_pred_all) / num_batches
             nmse_comp_sb[s_idx] += compute_nmse(h_ref, res_c1.h_hat_all) / num_batches
             nmse_comp_bb3[s_idx] += compute_nmse(h_ref, res_c3.h_hat_all) / num_batches
-            nmse_comp_bb5[s_idx] += compute_nmse(h_ref, res_c5.h_hat_all) / num_batches
             nmse_dd[s_idx] += compute_nmse(h_ref, res_dd.h_hat_all) / num_batches
             nmse_em[s_idx] += compute_nmse(h_ref, res_em.h_hat_all) / num_batches
 
@@ -251,7 +240,7 @@ def run_doppler_compensation_experiment(
 
         print(
             f"  SNR={snr_db:5.1f} dB | Doppler MAE(Hz): LS={mae_ls[s_idx]:5.1f} (RMSE={rmse_ls[s_idx]:5.1f}, "
-            f"CRLB={crlb_ls[s_idx]:4.1f}), Comp-SB={mae_sb_comp[s_idx]:4.1f}, EM={mae_em[s_idx]:4.1f} | "
+            f"CRLB={crlb_ls[s_idx]:4.1f}), Doppler DD-KF={mae_sb_comp[s_idx]:4.1f}, EM={mae_em[s_idx]:4.1f} | "
             f"NMSE: Uncomp-SB={nmse_uncomp_sb[s_idx]:.4f}, LS-Pred={nmse_ls_pred[s_idx]:.4f}, "
             f"Comp-BB3={nmse_comp_bb3[s_idx]:.4f}"
         )
@@ -342,7 +331,7 @@ def run_doppler_compensation_experiment(
     axes[2].semilogy(sym_axis, sym_nmse["dd"], color="#1f77b4", ls="--", lw=2.1,
                      label="DD-MMSE + Legendre")
     axes[2].semilogy(sym_axis, sym_nmse["comp_sb"], color="#00a8b5", ls="-", lw=2.2,
-                     label="LS-Comp. SB-Kalman ($B=1$)")
+                     label="Doppler DD-KF ($B=1$)")
     axes[2].semilogy(sym_axis, sym_nmse["comp_bb3"], color="#2ca02c", ls="-", lw=2.2,
                      label="LS-Comp. BB-Kalman ($B=3$)")
     axes[2].semilogy(sym_axis, sym_nmse["em"], color="#e31a8c", ls="-", lw=2.2,
@@ -379,7 +368,7 @@ def run_doppler_compensation_experiment(
     axes2[0].semilogy(snr_arr, mae_dd, color="#1f77b4", ls="-", marker="o", lw=2.1, ms=5.4,
                       label="DD-MMSE + Legendre MAE (Full Frame)")
     axes2[0].semilogy(snr_arr, mae_sb_comp, color="#00a8b5", ls="-", marker="D", lw=2.1, ms=5.2,
-                      label="LS-Comp. SB-Kalman ($B=1$) MAE")
+                      label="Doppler DD-KF ($B=1$) MAE")
     axes2[0].semilogy(snr_arr, mae_bb3_comp, color="#2ca02c", ls="--", marker="p", lw=2.1, ms=5.8,
                       label="LS-Comp. BB-Kalman ($B=3$) MAE")
     axes2[0].semilogy(snr_arr, mae_em, color="#e31a8c", ls="-", marker="s", lw=2.3, ms=5.6,
@@ -392,8 +381,8 @@ def run_doppler_compensation_experiment(
     axes2[0].legend(fontsize=7.5, loc="lower left")
 
     # Panel (b): Channel NMSE Before vs. After Doppler Compensation
-    axes2[1].semilogy(snr_arr, nmse_uncomp_bb2, color="#d62728", ls=":", marker="v", lw=2.0, ms=5.5,
-                      label="Uncomp. BB-Kalman ($B=2$)")
+    axes2[1].semilogy(snr_arr, nmse_uncomp_bb3, color="#d62728", ls=":", marker="v", lw=2.0, ms=5.5,
+                      label="Uncomp. BB-Kalman ($B=3$)")
     axes2[1].semilogy(snr_arr, nmse_uncomp_sb, color="#a65628", ls="--", marker="x", lw=2.0, ms=5.8,
                       label="Uncomp. SB-Kalman ($B=1$)")
     axes2[1].semilogy(snr_arr, nmse_ls_pred, color="#d4a017", ls="-.", marker="^", lw=2.1, ms=5.6,
@@ -401,11 +390,9 @@ def run_doppler_compensation_experiment(
     axes2[1].semilogy(snr_arr, nmse_dd, color="#1f77b4", ls="-", marker="o", lw=2.1, ms=5.4,
                       label="DD-MMSE + Legendre")
     axes2[1].semilogy(snr_arr, nmse_comp_sb, color="#00a8b5", ls="-", marker="D", lw=2.2, ms=5.2,
-                      label="LS-Comp. SB-Kalman ($B=1$)")
+                      label="Doppler DD-KF ($B=1$)")
     axes2[1].semilogy(snr_arr, nmse_comp_bb3, color="#2ca02c", ls="--", marker="^", lw=2.2, ms=5.4,
                       label="LS-Comp. BB-Kalman ($B=3$)")
-    axes2[1].semilogy(snr_arr, nmse_comp_bb5, color="#ff7f0e", ls=":", marker="p", lw=2.2, ms=5.8,
-                      label="LS-Comp. BB-Kalman ($B=5$)")
     axes2[1].semilogy(snr_arr, nmse_em, color="#e31a8c", ls="-", marker="s", lw=2.3, ms=5.6,
                       label="Soft-Decision EM + Legendre")
     axes2[1].set_title("(b) Uplink Channel NMSE Before vs. After Doppler Compensation")
@@ -429,26 +416,26 @@ def run_doppler_compensation_experiment(
     # =========================================================================
     csv_lines = [
         "snr_db,mae_ls_hz,rmse_ls_hz,crlb_ls_hz,mae_comp_sb_hz,mae_comp_bb3_hz,mae_dd_hz,mae_em_hz,"
-        "nmse_uncomp_sb,nmse_uncomp_bb2,nmse_ls_pred,nmse_comp_sb,nmse_comp_bb3,nmse_comp_bb5,nmse_dd,nmse_em"
+        "nmse_uncomp_sb,nmse_uncomp_bb3,nmse_ls_pred,nmse_comp_sb,nmse_comp_bb3,nmse_dd,nmse_em"
     ]
     md_lines = [
         f"# Uplink Linear-Regression Doppler Prediction & Channel Compensation Summary ({total_links} UT links/SNR, {device})\n",
-        "| SNR (dB) | LS MAE (Hz) | LS RMSE (Hz) | CRLB (Hz) | Comp-SB MAE (Hz) | EM MAE (Hz) | Uncomp. SB | Uncomp. BB ($B=2$) | LS Pred | **Comp. SB ($B=1$)** | **Comp. BB ($B=3$)** | **Comp. BB ($B=5$)** | DD-MMSE | EM |",
-        "|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+        "| SNR (dB) | LS MAE (Hz) | LS RMSE (Hz) | CRLB (Hz) | Doppler DD-KF MAE (Hz) | EM MAE (Hz) | Uncomp. SB | Uncomp. BB ($B=3$) | LS Pred | **Doppler DD-KF ($B=1$)** | **Comp. BB ($B=3$)** | DD-MMSE | EM |",
+        "|" + "---:|" * 13,
     ]
     for i, s_db in enumerate(snr_list):
         csv_lines.append(
             f"{s_db:.1f},{mae_ls[i]:.2f},{rmse_ls[i]:.2f},{crlb_ls[i]:.2f},"
             f"{mae_sb_comp[i]:.2f},{mae_bb3_comp[i]:.2f},{mae_dd[i]:.2f},{mae_em[i]:.2f},"
-            f"{nmse_uncomp_sb[i]:.6f},{nmse_uncomp_bb2[i]:.6f},{nmse_ls_pred[i]:.6f},"
-            f"{nmse_comp_sb[i]:.6f},{nmse_comp_bb3[i]:.6f},{nmse_comp_bb5[i]:.6f},"
+            f"{nmse_uncomp_sb[i]:.6f},{nmse_uncomp_bb3[i]:.6f},{nmse_ls_pred[i]:.6f},"
+            f"{nmse_comp_sb[i]:.6f},{nmse_comp_bb3[i]:.6f},"
             f"{nmse_dd[i]:.6f},{nmse_em[i]:.6f}"
         )
         md_lines.append(
             f"| {s_db:4.1f} | {mae_ls[i]:.1f} | {rmse_ls[i]:.1f} | {crlb_ls[i]:.1f} | "
             f"{mae_sb_comp[i]:.1f} | {mae_em[i]:.1f} | {nmse_uncomp_sb[i]:.4f} | "
-            f"{nmse_uncomp_bb2[i]:.4f} | {nmse_ls_pred[i]:.4f} | **{nmse_comp_sb[i]:.4f}** | "
-            f"**{nmse_comp_bb3[i]:.4f}** | **{nmse_comp_bb5[i]:.4f}** | {nmse_dd[i]:.4f} | {nmse_em[i]:.4f} |"
+            f"{nmse_uncomp_bb3[i]:.4f} | {nmse_ls_pred[i]:.4f} | **{nmse_comp_sb[i]:.4f}** | "
+            f"**{nmse_comp_bb3[i]:.4f}** | {nmse_dd[i]:.4f} | {nmse_em[i]:.4f} |"
         )
     (out_dir / "doppler_comp_summary.csv").write_text("\n".join(csv_lines) + "\n", encoding="utf-8")
     (out_dir / "doppler_comp_summary.md").write_text("\n".join(md_lines) + "\n", encoding="utf-8")
@@ -464,9 +451,8 @@ def run_doppler_compensation_experiment(
         "|---|---|---|---|---|---:|",
         f"| PB-MMSE + Phase-Time LS (Pilot-Only) | $\\mathcal{{O}}(K\\acute{{S}}M + K N_{{\\mathrm{{FFT}}}}\\log N_{{\\mathrm{{FFT}}}})$ | $\\mathcal{{O}}(\\acute{{S}} + N_{{\\mathrm{{FFT}}}}\\log N_{{\\mathrm{{FFT}}}})$ | 1 open-loop pass | $\\mathcal{{O}}(\\acute{{S}})$ | {timings['ls']:.2f} ms |",
         f"| Uncomp. SB-Kalman ($B=1$) | $\\mathcal{{O}}(K\\acute{{S}}(M + N_\\xi))$ | $\\mathcal{{O}}(\\acute{{S}} N_\\xi)$ | $\\acute{{S}} = 90$ updates | $\\mathcal{{O}}(1)$ | {timings['uncomp_sb']:.2f} ms |",
-        f"| LS-Comp. SB-Kalman ($B=1$) | $\\mathcal{{O}}(K\\acute{{S}}M + K(S_d N_\\xi + N_{{\\mathrm{{FFT}}}}\\log N_{{\\mathrm{{FFT}}}}))$ | $\\mathcal{{O}}(S_d N_\\xi + N_{{\\mathrm{{FFT}}}}\\log N_{{\\mathrm{{FFT}}}})$ | $S_d = 75$ updates | $\\mathcal{{O}}(1)$ | {timings['comp_sb']:.2f} ms |",
+        f"| Doppler DD-KF ($B=1$) | $\\mathcal{{O}}(K\\acute{{S}}M + K(S_d N_\\xi + N_{{\\mathrm{{FFT}}}}\\log N_{{\\mathrm{{FFT}}}}))$ | $\\mathcal{{O}}(S_d N_\\xi + N_{{\\mathrm{{FFT}}}}\\log N_{{\\mathrm{{FFT}}}})$ | $S_d = 75$ updates | $\\mathcal{{O}}(1)$ | {timings['comp_sb']:.2f} ms |",
         f"| LS-Comp. BB-Kalman ($B=3$) | $\\mathcal{{O}}(K\\acute{{S}}M + K(S_d(N_\\xi + B^2) + N_{{\\mathrm{{FFT}}}}\\log N_{{\\mathrm{{FFT}}}}))$ | $\\mathcal{{O}}(S_d(N_\\xi + B^2) + N_{{\\mathrm{{FFT}}}}\\log N_{{\\mathrm{{FFT}}}})$ | $\\lceil S_d/B\\rceil = 25$ updates | $\\mathcal{{O}}(B^2)$ | {timings['comp_bb3']:.2f} ms |",
-        f"| LS-Comp. BB-Kalman ($B=5$) | $\\mathcal{{O}}(K\\acute{{S}}M + K(S_d(N_\\xi + B^2) + N_{{\\mathrm{{FFT}}}}\\log N_{{\\mathrm{{FFT}}}}))$ | $\\mathcal{{O}}(S_d(N_\\xi + B^2) + N_{{\\mathrm{{FFT}}}}\\log N_{{\\mathrm{{FFT}}}})$ | $\\lceil S_d/B\\rceil = 15$ updates | $\\mathcal{{O}}(B^2)$ | {timings['comp_bb5']:.2f} ms |",
         f"| DD-MMSE + Legendre Regularization | $\\mathcal{{O}}(K\\acute{{S}}(K + M + N_\\xi) + K N_{{\\mathrm{{FFT}}}}\\log N_{{\\mathrm{{FFT}}}})$ | $\\mathcal{{O}}(\\acute{{S}} N_\\xi + N_{{\\mathrm{{FFT}}}}\\log N_{{\\mathrm{{FFT}}}})$ | 1 batch pass | $\\mathcal{{O}}(\\acute{{S}})$ | {timings['dd']:.2f} ms |",
         f"| Soft-Decision EM + Legendre ($I_{{\\mathrm{{EM}}}}$ iters) | $\\mathcal{{O}}(K\\acute{{S}}M + I_{{\\mathrm{{EM}}}} K(\\acute{{S}}N_\\xi + N_{{\\mathrm{{FFT}}}}\\log N_{{\\mathrm{{FFT}}}}))$ | $\\mathcal{{O}}(I_{{\\mathrm{{EM}}}}(\\acute{{S}}N_\\xi + N_{{\\mathrm{{FFT}}}}\\log N_{{\\mathrm{{FFT}}}}))$ | $I_{{\\mathrm{{EM}}}} = 10$ iters | $\\mathcal{{O}}(\\acute{{S}}N_\\xi)$ | {timings['em1']:.2f} ms/iter ({timings['em1']*10:.2f} ms total) |",
         "| Correlation-Based (CB, Doppler-Only) | $\\mathcal{O}(K(S^2 + N_{\\mathrm{FFT}}\\log N_{\\mathrm{FFT}}))$ | $\\mathcal{O}(S^2 + N_{\\mathrm{FFT}}\\log N_{\\mathrm{FFT}})$ | 1 pass | $\\mathcal{O}(S)$ | < 0.2 ms |",
@@ -485,11 +471,10 @@ def run_doppler_compensation_experiment(
         "mae_dd_hz": mae_dd,
         "mae_em_hz": mae_em,
         "nmse_uncomp_sb": nmse_uncomp_sb,
-        "nmse_uncomp_bb2": nmse_uncomp_bb2,
+        "nmse_uncomp_bb3": nmse_uncomp_bb3,
         "nmse_ls_pred": nmse_ls_pred,
         "nmse_comp_sb": nmse_comp_sb,
         "nmse_comp_bb3": nmse_comp_bb3,
-        "nmse_comp_bb5": nmse_comp_bb5,
         "nmse_dd": nmse_dd,
         "nmse_em": nmse_em,
         **{f"sym_nmse_{k}": v for k, v in sym_nmse.items()},

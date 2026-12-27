@@ -49,8 +49,8 @@ class Paper2Config:
     snr_db_list: Tuple[float, ...] = (-5.0, -2.5, 0.0, 2.5, 5.0, 7.5, 10.0)
     em_conv_snr_db: Tuple[float, ...] = (0.0, 5.0, 10.0)
 
-    # --- Future-ready BB-Kalman comparison interface ---
-    kalman_block_sizes: Tuple[int, ...] = (1, 2, 3, 5)  # B=1 is SB-Kalman (Paper 2 baseline); B>1 BB-Kalman
+    # --- Experiment settings: symbol-based reference and B=3 block tracker ---
+    kalman_block_sizes: Tuple[int, ...] = (1, 3)
 
     @property
     def num_rx_ant(self) -> int:

@@ -7,17 +7,17 @@ LEO Doppler, offline left pseudo-inverse beamspace decoupling A^dagger), driven 
 Phase-Time Linear-Regression (LS) Doppler estimation & compensation (ZERO oracle Doppler):
 
   - Exp. 1   : Uplink tracking trajectory (de-rotated complex plane) & per-symbol NMSE,
-               16-QAM BER, and frame-average NMSE vs. SNR (Perfect CSI, GA-Kalman,
-               LS-Comp. SB-Kalman, PB-MMSE + Phase-Time LS, DD-MMSE + Legendre,
+               16-QAM BER/SER, and frame-average NMSE vs. SNR (Perfect CSI, GA-Kalman,
+               Doppler-aware SB/BB-Kalman, amplitude/phase EKF, PB-MMSE + Phase-Time LS, DD-MMSE + Legendre,
                Soft-Decision EM + Legendre).
   - Exp. 2(a): Uplink orbital altitude comparison (H = 600 km vs. 1000 km).
   - Exp. 2(b): Uplink UPA array complexity scaling (M = 4x4, 8x8, 12x12, 16x16 UPA).
   - Exp. 3   : Random multi-UT Uplink topology statistics — empirical CDF & tail
                percentiles (p5 / median / mean / p95) at SNR = 5 dB.
   - Exp. 4   : Uplink Block-Based (BB) vs. Symbol-Based (SB) Kalman verification &
-               block-length tradeoff sweep B in {1, 2, 3, 5, 10, 15, 25, 75}.
+               block-length tradeoff sweep B in {1, 3}.
   - Exp. 5   : Uplink massive MIMO random-UT NMSE & 16-QAM BER vs. SNR across block
-               lengths B in {1, 2, 3, 5, 15, 25, 75} with runtime speedup table.
+               lengths B in {1, 3} with runtime speedup table.
 
 All plots strictly use vivid non-black color palettes and methodology-only naming.
 
@@ -52,6 +52,7 @@ from ..doppler_aided.estimators import (
     kalman_beamspace_tracker,
 )
 from ..doppler_aided.openntn_channel import OpenNTNPaper2Channel
+from ..doppler_aided.residual_doppler import amplitude_phase_ekf, ut_differential_power
 from .channel_wrapper import resolve_device
 
 RESULTS_DIR = Path(__file__).resolve().parents[2] / "results" / "kalman"
@@ -168,6 +169,7 @@ def _make_uplink_cfg(
 # =============================================================================
 # Experiment 1: Uplink Tracking Trajectory, Per-Symbol NMSE & SNR Sweep
 # =============================================================================
+@torch.no_grad()
 def run_experiment_1_uplink_tracking(
     device: str,
     num_frames: int,
@@ -191,6 +193,9 @@ def run_experiment_1_uplink_tracking(
     batches = [ch.sample_batch(batch_size) for _ in range(num_batches)]
     nu_refs = [est.reference_doppler(b.h_true.reshape(-1, S_tot)) for b in batches]
 
+    ut_hz2 = ut_differential_power(ch, torch.cat([b.elev_deg for b in batches]))
+    ut_hz2 = ut_hz2.expand(num_batches * batch_size, cfg.num_ut).reshape(num_batches, -1)
+
     # --- Part A: Shared channel realization across 3 SNRs (0, 5, 10 dB) ---
     traj_snrs = [0.0, 5.0, 10.0]
     b0 = batches[0]
@@ -198,7 +203,6 @@ def run_experiment_1_uplink_tracking(
     h0_ref = b0.h_true.reshape(N0, S_tot)
     xp0 = b0.x_pilots.reshape(N0, S)
     xd0 = b0.x_data.reshape(N0, cfg.num_data_symbols)
-    bd0 = b0.bits_data.reshape(N0, cfg.num_data_symbols, 4)
     nu0_ref = nu_refs[0]
     cand = (nu0_ref.abs() > 12e3) & (nu0_ref.abs() < 21e3)
     pick = int(torch.nonzero(cand, as_tuple=False)[0].item()) if cand.any() else 0
@@ -215,12 +219,17 @@ def run_experiment_1_uplink_tracking(
         res_ga = kalman_beamspace_tracker(yf, xp0, xd0, st1, s2f, ch.xi_16qam, T_sd, block_size=1, mode="ga_kalman", doppler_aided_a=True)
         res_sb = kalman_beamspace_tracker(yf, xp0, xd0, st1, s2f, ch.xi_16qam, T_sd, block_size=1, mode="dd_kalman", doppler_aided_a=True)
         res_bb3 = kalman_beamspace_tracker(yf, xp0, xd0, st1, s2f, ch.xi_16qam, T_sd, block_size=3, mode="dd_kalman", doppler_aided_a=True)
+        res_ekf = amplitude_phase_ekf(
+            yf, st1, s2f, ch.xi_16qam, cfg, b0.beta_norm.flatten(), ut_hz2[0], block_size=3,
+        )
         traj_res[snr_t] = {
+            "ekf": res_ekf,
+            "nmse_ekf": compute_nmse(h0_ref, res_ekf.h_hat_all),
+            "sym_ekf": _per_symbol_nmse(h0_ref, res_ekf.h_hat_all),
             "ga": res_ga, "sb": res_sb, "bb3": res_bb3,
             "nmse_ga": compute_nmse(h0_ref, res_ga.h_hat_all),
             "nmse_sb": compute_nmse(h0_ref, res_sb.h_hat_all),
             "nmse_bb3": compute_nmse(h0_ref, res_bb3.h_hat_all),
-            "ber_sb": _calc_ber(bd0, _syms_to_bits(res_sb.syms_hat, ch.xi_16qam, bit_lut)),
             "sym_ga": _per_symbol_nmse(h0_ref, res_ga.h_hat_all),
             "sym_sb": _per_symbol_nmse(h0_ref, res_sb.h_hat_all),
             "sym_bb3": _per_symbol_nmse(h0_ref, res_bb3.h_hat_all),
@@ -234,33 +243,36 @@ def run_experiment_1_uplink_tracking(
         z_sb = (r["sb"].h_hat_all[pick].to(torch.complex128) * derot_pick).cpu().numpy()
         z_bb3 = (r["bb3"].h_hat_all[pick].to(torch.complex128) * derot_pick).cpu().numpy()
         ax.plot(z_true.real, z_true.imag, color="#00a8b5", ls="-", lw=1.8, alpha=0.85, zorder=2, label="True OpenNTN uplink channel")
-        ax.plot(z_ga.real, z_ga.imag, color="#2ca02c", ls="--", lw=2.0, alpha=0.92, zorder=3, label="LS-Comp. GA-Kalman (B=1)")
-        ax.plot(z_sb.real, z_sb.imag, color="#d62728", ls="-", lw=2.1, alpha=0.95, zorder=4, label="LS-Comp. SB-Kalman (B=1)")
+        ax.plot(z_ga.real, z_ga.imag, color="#2ca02c", ls="--", lw=2.0, alpha=0.92, zorder=3, label="Doppler GA-KF (B=1)")
+        ax.plot(z_sb.real, z_sb.imag, color="#d62728", ls="-", lw=2.1, alpha=0.95, zorder=4, label="Doppler DD-KF (B=1)")
         ax.plot(z_bb3.real, z_bb3.imag, color="#1f77b4", ls="-.", lw=2.1, alpha=0.95, zorder=5, label="LS-Comp. BB-Kalman (B=3)")
+        z_ekf = (r["ekf"].h_hat_all[pick] * derot_pick).cpu().numpy()
+        ax.plot(z_ekf.real, z_ekf.imag, color="#D66B00", lw=1.9, zorder=6, label="Amplitude/phase EKF (B=3)")
         ax.plot(z_true.real[0], z_true.imag[0], "o", color="#9467bd", ms=6.0, zorder=6)
         ax.set_title(
-            f"SNR = {snr_t:.0f} dB\nNMSE: SB={r['nmse_sb']:.4f}, BB3={r['nmse_bb3']:.4f} | BER={r['ber_sb']:.1e}",
+            f"SNR = {snr_t:.0f} dB\nNMSE: SB={r['nmse_sb']:.4f}, BB3={r['nmse_bb3']:.4f}, EKF={r['nmse_ekf']:.4f}",
             fontsize=9.8,
         )
         ax.set_xlabel("Re{h} (Doppler de-rotated)")
         ax.grid(True, linestyle="--", alpha=0.45)
         ax.set_aspect("equal", adjustable="box")
     axes[0].set_ylabel("Im{h} (Doppler de-rotated)")
-    axes[0].legend(fontsize=7.8, loc="best")
+    fig.legend(*axes[0].get_legend_handles_labels(), fontsize=8.5, loc="lower center", ncol=5, frameon=False)
     fig.suptitle(
         f"Exp. 1: Uplink Beamspace Channel Tracking Trajectory (True Doppler = {nu0_ref[pick].item()/1e3:+.2f} kHz, "
         "OpenNTN NTN-CDL-C, 16x16 UPA)",
         fontsize=11.4, fontweight="bold", y=0.98,
     )
-    plt.tight_layout(rect=[0.0, 0.02, 1.0, 0.93])
+    plt.tight_layout(rect=[0.0, 0.08, 1.0, 0.93])
     fig.savefig(RESULTS_DIR / "exp1_fig1_tracking_trajectory.png", dpi=170, bbox_inches="tight")
     plt.close(fig)
 
     # --- Part B: Full SNR sweep (-5 .. 10 dB) ---
     snr_list = list(cfg.snr_db_list)
     n_snr = len(snr_list)
-    keys = ["perfect_csi", "pb_ls", "ga_kalman", "sb_comp", "bb3_comp", "dd_leg", "em_leg"]
+    keys = ["perfect_csi", "pb_ls", "ga_kalman", "sb_comp", "bb3_comp", "ekf_b3", "dd_leg", "em_leg"]
     ber = {k: np.zeros(n_snr) for k in keys}
+    ser = {k: np.zeros(n_snr) for k in keys}
     nmse = {k: np.zeros(n_snr) for k in keys if k != "perfect_csi"}
     dop_mae = np.zeros(n_snr)
 
@@ -281,6 +293,9 @@ def run_experiment_1_uplink_tracking(
             res_ga = kalman_beamspace_tracker(yf, xp, xd, st1, s2f, ch.xi_16qam, T_sd, block_size=1, mode="ga_kalman", doppler_aided_a=True)
             res_sb = kalman_beamspace_tracker(yf, xp, xd, st1, s2f, ch.xi_16qam, T_sd, block_size=1, mode="dd_kalman", doppler_aided_a=True)
             res_bb3 = kalman_beamspace_tracker(yf, xp, xd, st1, s2f, ch.xi_16qam, T_sd, block_size=3, mode="dd_kalman", doppler_aided_a=True)
+            res_ekf = amplitude_phase_ekf(
+                yf, st1, s2f, ch.xi_16qam, cfg, batch.beta_norm.flatten(), ut_hz2[b_idx], block_size=3,
+            )
             res_dd = est.stage2_dd_mmse(yf, xp, st1, s2f)
             res_em = est.stage2_em(yf, xp, st1, s2f, num_iters=cfg.num_em_iters)
 
@@ -289,14 +304,19 @@ def run_experiment_1_uplink_tracking(
             _, b_dd = _detect_16qam_syms_and_bits(yd, res_dd.h_hat_all[:, S:], s2f, ch.xi_16qam, bit_lut)
             _, b_em = _detect_16qam_syms_and_bits(yd, res_em.h_hat_all[:, S:], s2f, ch.xi_16qam, bit_lut)
 
-            ber["perfect_csi"][s_idx] += _calc_ber(bd, b_perf) / num_batches
-            ber["pb_ls"][s_idx] += _calc_ber(bd, b_pb) / num_batches
-            ber["ga_kalman"][s_idx] += _calc_ber(bd, _syms_to_bits(res_ga.syms_hat, ch.xi_16qam, bit_lut)) / num_batches
-            ber["sb_comp"][s_idx] += _calc_ber(bd, _syms_to_bits(res_sb.syms_hat, ch.xi_16qam, bit_lut)) / num_batches
-            ber["bb3_comp"][s_idx] += _calc_ber(bd, _syms_to_bits(res_bb3.syms_hat, ch.xi_16qam, bit_lut)) / num_batches
-            ber["dd_leg"][s_idx] += _calc_ber(bd, b_dd) / num_batches
-            ber["em_leg"][s_idx] += _calc_ber(bd, b_em) / num_batches
+            detected_bits = {
+                "perfect_csi": b_perf, "pb_ls": b_pb, "dd_leg": b_dd, "em_leg": b_em,
+                "ga_kalman": _syms_to_bits(res_ga.syms_hat, ch.xi_16qam, bit_lut),
+                "sb_comp": _syms_to_bits(res_sb.syms_hat, ch.xi_16qam, bit_lut),
+                "bb3_comp": _syms_to_bits(res_bb3.syms_hat, ch.xi_16qam, bit_lut),
+                "ekf_b3": _syms_to_bits(res_ekf.syms_hat, ch.xi_16qam, bit_lut),
+            }
+            for method, detected in detected_bits.items():
+                errors = detected != bd
+                ber[method][s_idx] += errors.double().mean().item() / num_batches
+                ser[method][s_idx] += errors.any(dim=-1).double().mean().item() / num_batches
 
+            nmse["ekf_b3"][s_idx] += compute_nmse(h_ref, res_ekf.h_hat_all) / num_batches
             nmse["pb_ls"][s_idx] += compute_nmse(h_ref, st1.h_pred_all) / num_batches
             nmse["ga_kalman"][s_idx] += compute_nmse(h_ref, res_ga.h_hat_all) / num_batches
             nmse["sb_comp"][s_idx] += compute_nmse(h_ref, res_sb.h_hat_all) / num_batches
@@ -307,69 +327,69 @@ def run_experiment_1_uplink_tracking(
 
         print(
             f"  SNR={snr_db:5.1f} dB | BER: Perf={ber['perfect_csi'][s_idx]:.2e}, GA={ber['ga_kalman'][s_idx]:.2e}, "
-            f"SB={ber['sb_comp'][s_idx]:.2e}, BB3={ber['bb3_comp'][s_idx]:.2e}, EM={ber['em_leg'][s_idx]:.2e} | "
-            f"NMSE: SB={nmse['sb_comp'][s_idx]:.4f}, BB3={nmse['bb3_comp'][s_idx]:.4f}, EM={nmse['em_leg'][s_idx]:.4f}"
+            f"EKF={ber['ekf_b3'][s_idx]:.2e}, SB={ber['sb_comp'][s_idx]:.2e}, BB3={ber['bb3_comp'][s_idx]:.2e}, EM={ber['em_leg'][s_idx]:.2e} | "
+            f"NMSE: EKF={nmse['ekf_b3'][s_idx]:.4f}, SB={nmse['sb_comp'][s_idx]:.4f}, BB3={nmse['bb3_comp'][s_idx]:.4f}, EM={nmse['em_leg'][s_idx]:.4f}"
         )
 
-    # Fig. 2 (1x3): Per-symbol NMSE | 16-QAM BER vs. SNR | Frame-average NMSE vs. SNR
+    # Fig. 2: per-symbol NMSE, frame NMSE, BER and SER
     snr_arr = np.asarray(snr_list)
     s_axis = np.arange(1, S_tot + 1)
-    fig, axes = plt.subplots(1, 3, figsize=(17.0, 5.2), dpi=170)
+    fig, panels = plt.subplots(2, 2, figsize=(14.0, 9.6), dpi=155)
+    axes = panels.ravel()
 
     snr_c = {0.0: "#ff7f0e", 5.0: "#1f77b4", 10.0: "#9467bd"}
     axes[0].axvspan(1, S, color="#fff3cd", alpha=0.4)
     for snr_t in traj_snrs:
         c = snr_c[snr_t]
-        axes[0].semilogy(s_axis, traj_res[snr_t]["sym_sb"], "-", color=c, lw=2.1, label=f"LS-Comp. SB, {snr_t:.0f} dB")
+        axes[0].semilogy(s_axis, traj_res[snr_t]["sym_sb"], "-", color=c, lw=2.1, label=f"Doppler DD-KF, {snr_t:.0f} dB")
         axes[0].semilogy(s_axis, traj_res[snr_t]["sym_bb3"], "--", color=c, lw=2.0, label=f"LS-Comp. BB (B=3), {snr_t:.0f} dB")
+        axes[0].semilogy(s_axis, traj_res[snr_t]["sym_ekf"], ":", color=c, lw=2.0, label=f"EKF (B=3), {snr_t:.0f} dB")
     axes[0].set_title(f"(a) Per-symbol NMSE across Uplink frame ({N0} links)")
     axes[0].set_xlabel("OFDM symbol index $s$ ($S=15$ pilots + $75$ data)")
     axes[0].set_ylabel("Per-symbol NMSE")
     axes[0].grid(True, which="both", linestyle="--", alpha=0.45)
-    axes[0].legend(fontsize=7.3, ncol=2, loc="upper right")
+    # Reserve space above the highest curve for the three-row legend.
+    low, high = axes[0].get_ylim()
+    axes[0].set_ylim(top=high * (high / low) ** .25)
+    axes[0].legend(fontsize=7.8, ncol=3, loc="upper right")
 
     m_styles = {
         "perfect_csi": ("#3b4cc0", "-.", "o", 2.2, "Perfect CSI (16-QAM)"),
         "pb_ls": ("#d4a017", "-.", "^", 1.9, "PB-MMSE + Phase-Time LS"),
-        "ga_kalman": ("#9467bd", ":", "d", 2.1, "LS-Comp. GA-Kalman (B=1)"),
-        "sb_comp": ("#00a8b5", "-", "D", 2.2, "LS-Comp. SB-Kalman (B=1)"),
+        "ga_kalman": ("#9467bd", ":", "d", 2.1, "Doppler GA-KF (B=1)"),
+        "sb_comp": ("#00a8b5", "-", "D", 2.2, "Doppler DD-KF (B=1)"),
         "bb3_comp": ("#2ca02c", "--", "^", 2.2, "LS-Comp. BB-Kalman (B=3)"),
+        "ekf_b3": ("#D66B00", "-", "D", 2.3, "Amplitude/phase EKF (B=3)"),
         "dd_leg": ("#1f77b4", "-", "o", 2.0, "DD-MMSE + Legendre"),
         "em_leg": ("#e31a8c", "-", "s", 2.3, "Soft-Decision EM + Legendre"),
     }
-    for k in keys:
-        c, ls, mk, lw, lbl = m_styles[k]
-        axes[1].semilogy(snr_arr, np.clip(ber[k], 1e-6, 1.0), linestyle=ls, marker=mk, color=c, lw=lw, ms=5.2, label=lbl)
-    axes[1].set_title("(b) Uncoded 16-QAM BER vs. SNR (Uplink)")
-    axes[1].set_xlabel("SNR (dB)")
-    axes[1].set_ylabel("Uncoded 16-QAM BER")
-    axes[1].set_ylim(1e-5, 1.0)
-    axes[1].grid(True, which="both", linestyle="--", alpha=0.45)
-    axes[1].legend(fontsize=7.4, loc="lower left")
-
-    for k in keys:
-        if k == "perfect_csi":
-            continue
-        c, ls, mk, lw, lbl = m_styles[k]
-        axes[2].semilogy(snr_arr, nmse[k], linestyle=ls, marker=mk, color=c, lw=lw, ms=5.2, label=lbl)
-    axes[2].set_title("(c) Frame-Average Channel NMSE vs. SNR (Uplink)")
-    axes[2].set_xlabel("SNR (dB)")
-    axes[2].set_ylabel("Channel NMSE")
-    axes[2].set_ylim(1e-4, 1.0)
-    axes[2].grid(True, which="both", linestyle="--", alpha=0.45)
-    axes[2].legend(fontsize=7.4, loc="lower left")
+    for ax, values, title in (
+        (axes[1], nmse, "(b) Frame-average channel NMSE"),
+        (axes[2], ber, "(c) Uncoded 16-QAM BER"),
+        (axes[3], ser, "(d) Uncoded 16-QAM SER"),
+    ):
+        for k, rates in values.items():
+            c, ls, mk, lw, lbl = m_styles[k]
+            ax.semilogy(snr_arr, np.where(rates > 0, rates, np.nan), linestyle=ls, marker=mk,
+                        color=c, lw=lw, ms=5.2, label=lbl)
+        ax.set_title(title)
+        ax.set_xlabel("SNR (dB)")
+        ax.grid(True, which="both", linestyle="--", alpha=0.35)
+        ax.legend(fontsize=8, loc="lower left")
+    fig.text(.5, .01, "Zero observed error rates are omitted on log axes.", ha="center", fontsize=9)
 
     fig.suptitle(
         "Exp. 1: Uplink mMIMO-OFDM Channel Tracking Performance (OpenNTN NTN-CDL-C, 2 GHz, 600 km, 16x16 UPA)",
         fontsize=11.6, fontweight="bold", y=0.98,
     )
-    plt.tight_layout(rect=[0.0, 0.0, 1.0, 0.94])
+    plt.tight_layout(rect=[0.0, 0.035, 1.0, 0.94])
     fig.savefig(RESULTS_DIR / "exp1_fig2_tracking_performance.png", dpi=170)
     plt.close(fig)
 
     out = {"snr_db": snr_arr, "dop_mae_hz": dop_mae}
     for k in keys:
         out[f"ber_{k}"] = ber[k]
+        out[f"ser_{k}"] = ser[k]
         if k in nmse:
             out[f"nmse_{k}"] = nmse[k]
     return out
@@ -454,7 +474,7 @@ def run_experiment_2a_uplink_altitude(
     }
     m_meta = {
         "perfect_csi": ("-.", "o", "Perfect CSI"),
-        "sb_comp": ("-", "s", "LS-Comp. SB-Kalman (B=1)"),
+        "sb_comp": ("-", "s", "Doppler DD-KF (B=1)"),
         "bb3_comp": ("--", "^", "LS-Comp. BB-Kalman (B=3)"),
         "em_leg": (":", "d", "Soft-Decision EM + Leg."),
     }
@@ -557,7 +577,7 @@ def run_experiment_2b_uplink_complexity(device: str, seed: int) -> Dict[str, np.
     axes[0].plot(m_arr, t_ls, color="#d4a017", ls="-.", marker="^", lw=2.1, ms=6.0, label="PB-MMSE + Phase-Time LS")
     axes[0].plot(m_arr, t_dd, color="#1f77b4", ls="-", marker="o", lw=2.1, ms=6.0, label="DD-MMSE + Legendre")
     axes[0].plot(m_arr, t_bb3, color="#2ca02c", ls="--", marker="^", lw=2.2, ms=6.2, label="LS-Comp. BB-Kalman (B=3)")
-    axes[0].plot(m_arr, t_sb, color="#00a8b5", ls="-", marker="D", lw=2.1, ms=5.8, label="LS-Comp. SB-Kalman (B=1)")
+    axes[0].plot(m_arr, t_sb, color="#00a8b5", ls="-", marker="D", lw=2.1, ms=5.8, label="Doppler DD-KF (B=1)")
     axes[0].plot(m_arr, t_em, color="#e31a8c", ls="-", marker="s", lw=2.3, ms=6.0, label="Soft-Decision EM + Legendre (10 iters)")
     axes[0].set_title(f"(a) Total Uplink Runtime vs. UPA Antennas $M$ ({device})")
     axes[0].set_xlabel("Satellite UPA antennas $M$")
@@ -567,7 +587,7 @@ def run_experiment_2b_uplink_complexity(device: str, seed: int) -> Dict[str, np.
     axes[0].legend(fontsize=7.8, loc="upper left")
 
     # Panel (b): Bar comparison at M=256 (16x16 UPA, K=10)
-    names = ["PB-MMSE\n+ LS", "DD-MMSE\n+ Leg.", "LS-Comp.\nBB (B=3)", "LS-Comp.\nSB (B=1)", "Soft-EM\n(10 iters)"]
+    names = ["PB-MMSE\n+ LS", "DD-MMSE\n+ Leg.", "LS-Comp.\nBB (B=3)", "Doppler\nDD-KF", "Soft-EM\n(10 iters)"]
     vals_256 = [t_ls[-1], t_dd[-1], t_bb3[-1], t_sb[-1], t_em[-1]]
     bar_colors = ["#d4a017", "#1f77b4", "#2ca02c", "#00a8b5", "#e31a8c"]
     bars = axes[1].bar(names, vals_256, color=bar_colors, edgecolor="#ffffff", linewidth=1.2)
@@ -610,14 +630,13 @@ def run_experiment_3_uplink_statistics(
     T_sd, S, S_tot = cfg.ofdm_symbol_duration_s, cfg.num_pilots, cfg.frame_length
     num_batches = max(1, (num_frames + batch_size - 1) // batch_size)
 
-    m_keys = ["uncomp_sb", "pb_ls", "dd_leg", "sb_comp", "bb3_comp", "bb5_comp", "em_leg"]
+    m_keys = ["uncomp_sb", "pb_ls", "dd_leg", "sb_comp", "bb3_comp", "em_leg"]
     m_labels = {
         "uncomp_sb": "Uncomp. SB-Kalman (B=1)",
         "pb_ls": "PB-MMSE + Phase-Time LS",
         "dd_leg": "DD-MMSE + Legendre",
-        "sb_comp": "LS-Comp. SB-Kalman (B=1)",
+        "sb_comp": "Doppler DD-KF (B=1)",
         "bb3_comp": "LS-Comp. BB-Kalman (B=3)",
-        "bb5_comp": "LS-Comp. BB-Kalman (B=5)",
         "em_leg": "Soft-Decision EM + Legendre",
     }
     nmse_links = {k: [] for k in m_keys}
@@ -640,7 +659,6 @@ def run_experiment_3_uplink_statistics(
         res_u1 = kalman_beamspace_tracker(yf, xp, xd, st1, s2f, ch.xi_16qam, T_sd, block_size=1, doppler_aided_a=False)
         res_c1 = kalman_beamspace_tracker(yf, xp, xd, st1, s2f, ch.xi_16qam, T_sd, block_size=1, doppler_aided_a=True)
         res_c3 = kalman_beamspace_tracker(yf, xp, xd, st1, s2f, ch.xi_16qam, T_sd, block_size=3, doppler_aided_a=True)
-        res_c5 = kalman_beamspace_tracker(yf, xp, xd, st1, s2f, ch.xi_16qam, T_sd, block_size=5, doppler_aided_a=True)
         res_dd = est.stage2_dd_mmse(yf, xp, st1, s2f)
         res_em = est.stage2_em(yf, xp, st1, s2f, num_iters=cfg.num_em_iters)
 
@@ -657,7 +675,6 @@ def run_experiment_3_uplink_statistics(
             "dd_leg": (res_dd.h_hat_all, b_dd),
             "sb_comp": (res_c1.h_hat_all, _syms_to_bits(res_c1.syms_hat, ch.xi_16qam, bit_lut)),
             "bb3_comp": (res_c3.h_hat_all, _syms_to_bits(res_c3.syms_hat, ch.xi_16qam, bit_lut)),
-            "bb5_comp": (res_c5.h_hat_all, _syms_to_bits(res_c5.syms_hat, ch.xi_16qam, bit_lut)),
             "em_leg": (res_em.h_hat_all, b_em),
         }
         for k, (hh, bh) in res_map.items():
@@ -676,7 +693,6 @@ def run_experiment_3_uplink_statistics(
         "dd_leg": ("#1f77b4", "-", 2.1),
         "sb_comp": ("#00a8b5", "-", 2.2),
         "bb3_comp": ("#2ca02c", "--", 2.3),
-        "bb5_comp": ("#ff7f0e", ":", 2.2),
         "em_leg": ("#e31a8c", "-", 2.3),
     }
     fig, axes = plt.subplots(1, 2, figsize=(13.8, 5.2), dpi=170)
@@ -701,7 +717,7 @@ def run_experiment_3_uplink_statistics(
     axes[1].bar(x_pos, means, width=w, color="#1f77b4", label="Mean")
     axes[1].bar(x_pos + w, p95s, width=w, color="#d62728", label="Tail (p95)")
     axes[1].set_yscale("log")
-    axes[1].set_xticks(x_pos, ["Uncomp.\nSB", "PB-MMSE\n+ LS", "DD-MMSE\n+ Leg.", "Comp.\nSB", "Comp.\nBB3", "Comp.\nBB5", "Soft-EM\n+ Leg."], fontsize=8.0)
+    axes[1].set_xticks(x_pos, ["Uncomp.\nSB", "PB-MMSE\n+ LS", "DD-MMSE\n+ Leg.", "Doppler\nDD-KF", "Comp.\nBB3", "Soft-EM\n+ Leg."], fontsize=8.0)
     axes[1].set_ylabel("Channel NMSE")
     axes[1].set_title(f"(b) Median vs. Mean vs. p95 Tail NMSE (SNR = {snr_ref_db:.0f} dB)")
     axes[1].grid(True, which="both", axis="y", linestyle="--", alpha=0.45)
@@ -759,8 +775,8 @@ def run_experiment_4_uplink_bb_tradeoff(
     num_batches = max(1, (num_frames + batch_size - 1) // batch_size)
     batches = [ch.sample_batch(batch_size) for _ in range(num_batches)]
 
-    # --- Part A: SNR sweep for B in {1, 3, 5, 15, 25} vs Perfect CSI & Soft-EM ---
-    b_snr_list = [1, 3, 5, 15, 25]
+    # --- Part A: SNR sweep for B in {1, 3} vs Perfect CSI & Soft-EM ---
+    b_snr_list = cfg.kalman_block_sizes
     ber_perf = np.zeros(n_snr)
     ber_em = np.zeros(n_snr)
     nmse_em = np.zeros(n_snr)
@@ -795,16 +811,13 @@ def run_experiment_4_uplink_bb_tradeoff(
             f"  SNR={snr_db:5.1f} dB | BER: Perf={ber_perf[s_idx]:.2e}, "
             + ", ".join(f"B={B}:{ber_b[B][s_idx]:.2e}" for B in b_snr_list)
             + " | NMSE: "
-            + ", ".join(f"B={B}:{nmse_b[B][s_idx]:.4f}" for B in (1, 3, 5, 15, 25))
+            + ", ".join(f"B={B}:{nmse_b[B][s_idx]:.4f}" for B in b_snr_list)
         )
 
     snr_arr = np.asarray(snr_list)
     b_styles = {
-        1: ("#00a8b5", "-", "s", 2.3, "LS-Comp. SB-Kalman ($B=1$, 75 upd)"),
+        1: ("#00a8b5", "-", "s", 2.3, "Doppler DD-KF ($B=1$, 75 upd)"),
         3: ("#2ca02c", "--", "^", 2.3, "LS-Comp. BB-Kalman ($B=3$, 25 upd)"),
-        5: ("#1f77b4", "-", "o", 2.2, "LS-Comp. BB-Kalman ($B=5$, 15 upd)"),
-        15: ("#9467bd", "-.", "d", 2.1, "LS-Comp. BB-Kalman ($B=15$, 5 upd)"),
-        25: ("#ff7f0e", ":", "v", 2.1, "LS-Comp. BB-Kalman ($B=25$, 3 upd)"),
     }
     fig, axes = plt.subplots(1, 2, figsize=(13.6, 5.2), dpi=170)
     axes[0].semilogy(snr_arr, np.clip(ber_perf, 1e-6, 1.0), color="#3b4cc0", ls="-.", marker="o", lw=2.2, ms=5.4, label="Perfect CSI (16-QAM)")
@@ -829,8 +842,8 @@ def run_experiment_4_uplink_bb_tradeoff(
     fig.savefig(out_dir / "exp4_fig1_bb_vs_sb_ber_nmse.png", dpi=170)
     plt.close(fig)
 
-    # --- Part B: Block-length tradeoff sweep B in {1, 2, 3, 5, 10, 15, 25, 75} ---
-    b_sweep = [1, 2, 3, 5, 10, 15, 25, 75]
+    # --- Part B: Block-length tradeoff sweep B in {1, 3} ---
+    b_sweep = cfg.kalman_block_sizes
     sweep_snrs = [0.0, 5.0, 10.0]
     sweep_ber = {s: np.zeros(len(b_sweep)) for s in sweep_snrs}
     sweep_nmse = {s: np.zeros(len(b_sweep)) for s in sweep_snrs}
@@ -877,42 +890,34 @@ def run_experiment_4_uplink_bb_tradeoff(
     snr_sty = {0.0: ("#ff7f0e", "--", "^"), 5.0: ("#1f77b4", "-.", "o"), 10.0: ("#d62728", "-", "s")}
     for s_db in sweep_snrs:
         c, ls, mk = snr_sty[s_db]
-        ber_ref = float(np.clip(sweep_ber[s_db][0], 1e-5, 1.0))
-        mse_ref = float(sweep_nmse[s_db][0])
-        axes[0].semilogy(b_arr, np.clip(sweep_ber[s_db], 1e-5, 1.0), linestyle=ls, marker=mk, color=c, lw=2.2, ms=5.5, label=f"BB-Kalman ({s_db:.0f} dB)")
-        axes[0].axhline(ber_ref, color=c, linestyle=":", lw=1.7, alpha=0.85, label=f"SB-Kalman ref ({s_db:.0f} dB)")
-        axes[1].semilogy(b_arr, sweep_nmse[s_db], linestyle=ls, marker=mk, color=c, lw=2.2, ms=5.5, label=f"BB-Kalman ({s_db:.0f} dB)")
-        axes[1].axhline(mse_ref, color=c, linestyle=":", lw=1.7, alpha=0.85, label=f"SB-Kalman ref ({s_db:.0f} dB)")
-    axes[0].set_title("(a) 16-QAM BER vs. block length $B$ (with SB ref)")
+        for ax, values in zip(axes[:2], (np.clip(sweep_ber[s_db], 1e-5, 1.0), sweep_nmse[s_db])):
+            ax.semilogy(b_arr, values, linestyle=ls, marker=mk, color=c, lw=2.2, ms=5.5, label=f"{s_db:.0f} dB")
+    axes[0].set_title("(a) 16-QAM BER")
     axes[0].set_ylabel("Uncoded 16-QAM BER")
     axes[0].set_ylim(1e-5, 1.0)
-    axes[1].set_title("(b) Channel NMSE vs. block length $B$ (with SB ref)")
+    axes[1].set_title("(b) Channel NMSE")
     axes[1].set_ylabel("Channel NMSE")
-    for ax in axes[:2]:
-        ax.set_xscale("log")
-        ax.set_xticks(b_sweep, [str(b) for b in b_sweep])
-        ax.set_xlabel("Block length $B$ (OFDM symbols)")
+    for ax in axes:
+        ax.set_xticks(b_sweep, ["SB (B=1)" if b == 1 else f"BB (B={b})" for b in b_sweep])
+        ax.margins(x=0.15)
         ax.grid(True, which="both", linestyle="--", alpha=0.45)
-        ax.legend(fontsize=7.3, ncol=2, loc="upper left")
+    for ax in axes[:2]:
+        ax.legend(fontsize=8.0, ncol=3, loc="best")
 
     ax2 = axes[2]
     ax2.plot(b_arr, sweep_ms, color="#d62728", ls="-", marker="o", lw=2.2, ms=6, label=f"Runtime ({device})")
-    ax2.set_xscale("log")
-    ax2.set_xticks(b_sweep, [str(b) for b in b_sweep])
-    ax2.set_xlabel("Block length $B$ (OFDM symbols)")
     ax2.set_ylabel("Wall-clock time per 10-UT frame (ms)", color="#d62728")
     ax2.tick_params(axis="y", labelcolor="#d62728")
-    ax2.grid(True, which="both", linestyle="--", alpha=0.45)
     ax2.set_title("(c) Runtime & tracking updates ($\\lceil S_d/B \\rceil$) vs. $B$")
     ax2_r = ax2.twinx()
-    ax2_r.semilogy(b_arr, np.ceil(float(S_d) / b_arr), color="#1f77b4", ls="--", marker="s", lw=1.9, ms=5, label="Updates per UT ($\\lceil S_d/B \\rceil$)")
+    ax2_r.plot(b_arr, np.ceil(float(S_d) / b_arr), color="#1f77b4", ls="--", marker="s", lw=1.9, ms=5, label="Updates per UT ($\\lceil S_d/B \\rceil$)")
     ax2_r.set_ylabel("Kalman updates per UT", color="#1f77b4")
     ax2_r.tick_params(axis="y", labelcolor="#1f77b4")
     l1, lb1 = ax2.get_legend_handles_labels()
     l2, lb2 = ax2_r.get_legend_handles_labels()
     ax2.legend(l1 + l2, lb1 + lb2, fontsize=8.0, loc="upper right")
 
-    fig.suptitle("Exp. 4: Uplink BB-Kalman Block-Length Tradeoff (OpenNTN NTN-CDL-C, 16x16 UPA, K=10)", fontsize=11.8, fontweight="bold", y=0.98)
+    fig.suptitle("Exp. 4: Uplink SB-Kalman and BB-Kalman (OpenNTN NTN-CDL-C, 16x16 UPA, K=10)", fontsize=11.8, fontweight="bold", y=0.98)
     plt.tight_layout(rect=[0.0, 0.0, 1.0, 0.94])
     fig.savefig(out_dir / "exp4_fig2_block_length_tradeoff.png", dpi=170)
     plt.close(fig)
@@ -935,15 +940,15 @@ def run_experiment_5_uplink_random_bb_sweep(
     snr_ref_db: float = 5.0,
     results_dir: Optional[Path] = None,
 ) -> Dict[str, np.ndarray]:
-    """Exp. 5: Uplink mMIMO random-UT NMSE & 16-QAM BER vs. SNR across B in {1,2,3,5,15,25,75}."""
+    """Exp. 5: Uplink mMIMO random-UT NMSE & 16-QAM BER vs. SNR across B in {1, 3}."""
     out_dir = Path(results_dir) if results_dir is not None else RESULTS_DIR
     out_dir.mkdir(parents=True, exist_ok=True)
-    b_list = [1, 2, 3, 5, 15, 25, 75]
     print("\n" + "=" * 78)
     print("Experiment 5: Uplink mMIMO Random-UT BB-Kalman vs. SB-Kalman Sweep (16x16 UPA, K=10)")
     print("=" * 78)
 
     cfg = _make_uplink_cfg(600.0, 16)
+    b_list = cfg.kalman_block_sizes
     ch = OpenNTNPaper2Channel(cfg, device=device, seed=seed + 500)
     est = Paper2Estimators(cfg.num_pilots, cfg.frame_length, cfg.ofdm_symbol_duration_s, ch.xi_16qam, device)
     bit_lut = _build_16qam_bit_lut(ch)
@@ -1002,13 +1007,8 @@ def run_experiment_5_uplink_random_bb_sweep(
         )
 
     styles_5 = {
-        1: ("#e31a8c", "-", "s", 2.3, "LS-Comp. SB-Kalman ($B=1$, 75 upd)"),
-        2: ("#00a8b5", "--", "o", 2.0, "LS-Comp. BB-Kalman ($B=2$, 38 upd)"),
+        1: ("#e31a8c", "-", "s", 2.3, "Doppler DD-KF ($B=1$, 75 upd)"),
         3: ("#2ca02c", "-", "^", 2.3, "LS-Comp. BB-Kalman ($B=3$, 25 upd)"),
-        5: ("#1f77b4", "-.", "d", 2.2, "LS-Comp. BB-Kalman ($B=5$, 15 upd)"),
-        15: ("#9467bd", "--", "v", 2.0, "LS-Comp. BB-Kalman ($B=15$, 5 upd)"),
-        25: ("#ff7f0e", ":", "p", 2.1, "LS-Comp. BB-Kalman ($B=25$, 3 upd)"),
-        75: ("#d62728", ":", "x", 2.1, "LS-Comp. BB-Kalman ($B=75$, 1 upd)"),
     }
     fig, axes = plt.subplots(1, 2, figsize=(13.8, 5.3), dpi=170)
     for B in b_list:
