@@ -1,0 +1,69 @@
+{
+  "python": "3.12.14",
+  "os": "Linux-6.18.64-x86_64-with-glibc2.41",
+  "cpu": "x86_64",
+  "torch": "2.9.1+cpu",
+  "sionna": "2.2.1",
+  "openntn": "n/a",
+  "numpy": "2.5.5",
+  "device": "cpu",
+  "gpu": "none",
+  "link_direction": "uplink symbol-by-symbol (2 GHz, 600 km, 16x16 UPA, K=10 UTs, OFDM 60 kHz, 16-QAM)",
+  "config": {
+    "bandwidth_hz": 15000000.0,
+    "carrier_frequency_hz": 2000000000.0,
+    "subcarrier_spacing_hz": 60000.0,
+    "fft_size": 256,
+    "cyclic_prefix_length": 18,
+    "earth_radius_km": 6371.0,
+    "satellite_height_km": 600.0,
+    "satellite_speed_mps": 7500.0,
+    "max_sat_doppler_hz": 48000.0,
+    "upa_mx": 16,
+    "upa_my": 16,
+    "num_ut": 10,
+    "max_nadir_rad": 0.6283185307179586,
+    "elev_min_deg": 30.0,
+    "elev_max_deg": 90.0,
+    "channel_backend": "openntn_cdl",
+    "cdl_profile": "C",
+    "k_factor_db": 10.0,
+    "delay_spread_s": 2.5e-07,
+    "max_mp_delay_s": 1e-06,
+    "num_nlos_paths": 4,
+    "max_ut_speed_kmh": 100.0,
+    "num_bits_per_symbol": 4,
+    "num_pilots": 15,
+    "frame_length": 90,
+    "num_em_iters": 3,
+    "snr_db_list": [
+      -5.0,
+      -2.5,
+      0.0,
+      2.5,
+      5.0,
+      7.5,
+      10.0
+    ],
+    "em_conv_snr_db": [
+      0.0,
+      5.0,
+      10.0
+    ]
+  },
+  "seed": 42,
+  "frames": 1000,
+  "batch_size": 50,
+  "threads": 1,
+  "base_commit": "aa8dbfd",
+  "linear_kf": {
+    "transition": "exp(j*2*pi*nu_PB*T)",
+    "modes": {
+      "DD-Kalman": "dd_kalman",
+      "PB-Kalman": "pb_kalman",
+      "GA-Kalman": "ga_kalman"
+    },
+    "ber": "one-step prior decisions",
+    "initial_symbol": 15
+  }
+}

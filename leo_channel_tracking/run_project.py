@@ -1,6 +1,7 @@
 """Unified CLI entry point for the LEO Channel Tracking & Doppler Estimation project.
 
-Stages (all symbol-by-symbol):
+Stages:
+  - ``--stage core`` (default)       : native DD-EKF, matched channel NMSE, BER and runtime only.
   - ``--stage kalman``            : Uplink mMIMO-OFDM symbol-by-symbol tracking suite (Exp. 1-3),
                                     saved under ``results/kalman/``.
   - ``--stage doppler_comp``      : Phase-Time LS Doppler regression, compensation & Big-O complexity,
@@ -47,8 +48,8 @@ def main() -> None:
     parser.add_argument(
         "--stage",
         type=str,
-        choices=["kalman", "doppler_comp", "paper2", "kalman_hypothesis", "process_noise", "transition", "all"],
-        default="paper2",
+        choices=["core", "kalman", "doppler_comp", "paper2", "kalman_hypothesis", "process_noise", "transition", "all"],
+        default="core",
         help="Experiment stage. Run kalman_hypothesis, transition and process_noise separately from 'all'.",
     )
     parser.add_argument(
@@ -79,6 +80,10 @@ def main() -> None:
     )
     parser.add_argument("--seed", type=int, default=42, help="Random seed.")
     args = parser.parse_args()
+
+    if args.stage == "core":
+        from .doppler_aided import exp_core
+        exp_core.run(args.mode, args.device, args.backend, args.seed)
 
     if args.stage == "transition":
         from .doppler_aided import exp_transition

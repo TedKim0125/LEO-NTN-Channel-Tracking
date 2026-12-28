@@ -1,4 +1,4 @@
-"""Statistical residual Doppler priors and a decision-directed amplitude/phase EKF."""
+"""Doppler statistics and a decision-directed EKF on uncompensated observations."""
 
 from __future__ import annotations
 
@@ -60,17 +60,11 @@ def amplitude_phase_ekf(
     rho_omega: float = 1.0,
     record_prior: bool = False,
 ) -> EstimatorResult:
-    """Symbol-by-symbol EKF tracking [amplitude, amplitude slope, phase, residual rad/symbol].
+    """Native EKF on [a, da, total phase, total rad/symbol], one prediction per decision.
 
-    y_tilde is [links, symbols], beta and sigma_eff2 are per link, and ut_hz2
-    is a statistical scalar or a value per link. Only pilot estimates and
-    previous symbols feed the current symbol's hard decision. nu_hat_hz is
-    the final posterior frequency, never used to re-detect past symbols.
-
-    Rotating the observation by the predicted phase makes the real Jacobian
-    [[1,0,0,0], [0,0,a,0]]. Thus the two 2x2 covariance blocks stay independent.
-    Each column of p, c, u holds the position variance, cross covariance and
-    slope variance for one pair (amplitude or phase).
+    Pilot estimates define the posterior at symbol S. Data observations remain
+    in the original beamspace coordinates. The hard decision is fixed for the
+    measurement update, and never used to re-detect the current symbol.
     """
     if not (0 <= rho_a <= 1 and 0 <= rho_omega <= 1):
         raise ValueError("slope correlations must be in [0, 1]")
@@ -81,65 +75,70 @@ def amplitude_phase_ekf(
     r = sigma_eff2.reshape(links).double()
     q_ls, q_ut = _drift_powers(r, beta.reshape(links), ut_hz2.expand(links), cfg)
     xi = constellation.to(device=y_tilde.device, dtype=torch.complex128)
-    times = torch.arange(1, length + 1, dtype=torch.float64, device=y_tilde.device) * T
-    nu_p = stage1.nu_hat_hz.double()
-    rotation = torch.exp(2j * math.pi * nu_p[:, None] * times)
-    y = y_tilde * rotation.conj()
 
-    alpha = stage1.alpha_hat.to(torch.complex128)
-    a = alpha.abs().clamp_min(1e-8)
-    theta = alpha.angle()
-    slope = r.new_zeros((links, 2))
+    # Same Eq. (12) state at the LAST pilot as DD-Kalman. Compute in
+    # complex128 rather than reading the rounded complex64 h_pred_all.
+    omega = 2 * math.pi * stage1.nu_hat_hz.double() * T
+    h_last = stage1.alpha_hat.cdouble() * torch.exp(1j * S * omega)
+    a = h_last.abs().clamp_min(1e-8)
+    phi = h_last.angle()
+    rate = torch.stack((torch.zeros_like(omega), omega), dim=1)
     rho = r.new_tensor([rho_a, rho_omega])
-    p0 = r / (2 * S)
-    p = torch.stack((p0, p0 / a.square()), dim=1)
-    c = torch.zeros_like(p)
+    # Optional damping applies to the deviation from the pilot Doppler only.
+    offset = (1 - rho) * rate
+
+    # Two 2x2 blocks [[p,c],[c,u]]. Transport the pilot-fit uncertainty
+    # once to the endpoint. For S=15 the terms are 49*u and 7*u.
+    var = r / (2 * S)
+    p_fit = torch.stack((var, var / a.square()), dim=1)
     u = torch.stack((q_ut / 2, (q_ls + q_ut / 2) / a.square()), dim=1)
+    lag = (S - 1) / 2
+    p, c = p_fit + lag**2 * u, lag * u
     drive = (1 - rho.square()) * u
+
     h_hat = torch.empty_like(y_tilde)
     h_hat[:, :S] = stage1.h_pred_all[:, :S]
     detected = torch.empty_like(y_tilde[:, S:])
     priors = []
-
     for s in range(S, length):
-        # First data symbol bridges from pilot midpoint (S+1)/2 to s=S+1 (1-based); thereafter D=1.
-        D = (S + 1) / 2.0 if s == S else 1.0
-        a = (a + D * slope[:, 0]).clamp_min(1e-8)
-        theta = theta + D * slope[:, 1]
-        slope = rho * slope
-        # F = [[1,D],[0,rho]], P_pred = F P F^T + diag(0,drive).
-        p = p + 2 * D * c + D**2 * u
-        c = rho * (c + D * u)
-        u = rho.square() * u + drive
+        # Identical unit step for symbols S+1 through L (16 through 90).
+        a = (a + rate[:, 0]).clamp_min(1e-8)
+        phi = phi + rate[:, 1]
+        rate = rho * rate + offset
+        p, c, u = p + 2*c + u, rho * (c + u), rho.square() * u + drive
 
-        y_s = y[:, s]
-        unit = torch.exp(1j * theta)
+        y = y_tilde[:, s]
+        unit = torch.exp(1j * phi)
+        prior = a * unit
         if record_prior:
-            priors.append(a * unit * rotation[:, s])
-        equalized = y_s * (a * unit.conj() / (a.square() + r))
-        decision = xi[(equalized[:, None] - xi).abs().argmin(dim=-1)]
-        detected[:, s - S] = decision
+            priors.append(prior)
+        equalized = y * (prior.conj() / (a.square() + r))
+        d = xi[(equalized[:, None] - xi).abs().argmin(dim=-1)]
+        detected[:, s - S] = d
 
-        # Conditional on a correct decision, the projected observation has
-        # complex variance r / |d|^2, split equally between the two quadratures.
-        energy = decision.abs().square()
-        z = (decision.conj() * y_s) * unit.conj() / energy
-        innovation = torch.stack((z.real - a, z.imag), dim=1)
-        jac = torch.stack((torch.ones_like(a), a), dim=1)
-        noise = (r / (2 * energy))[:, None]
-        denom = jac.square() * p + noise
-        correction = jac * innovation / denom
-        slope = slope + c * correction
+        # Raw I/Q innovation. The two nonzero Jacobian columns are b
+        # and j*a*b (complex notation), orthogonal with noise (r/2)*I.
+        # Apply the gain in that basis without forming a batched inverse.
+        error = y - d * prior
+        b = d * unit
+        proj = b.conj() * error
+        jac_error = torch.stack((proj.real, a * proj.imag), dim=1)
+        energy = d.abs().square()
+        jac2 = torch.stack((energy, a.square() * energy), dim=1)
+        noise = r[:, None] / 2
+        denom = jac2 * p + noise
+        correction = jac_error / denom
+        rate = rate + c * correction
         delta = p * correction
         a = (a + delta[:, 0]).clamp_min(1e-8)
-        theta = theta + delta[:, 1]
-        u = (u - (jac * c).square() / denom).clamp_min(0)
+        phi = phi + delta[:, 1]
+        u = (u - jac2 * c.square() / denom).clamp_min(0)
         p, c = p * noise / denom, c * noise / denom
-        h_hat[:, s] = (a * torch.exp(1j * theta)) * rotation[:, s]
+        h_hat[:, s] = a * torch.exp(1j * phi)
 
     return EstimatorResult(
         h_hat_all=h_hat,
         syms_hat=detected,
-        nu_hat_hz=nu_p + slope[:, 1] / (2 * math.pi * T),
+        nu_hat_hz=rate[:, 1] / (2 * math.pi * T),
         h_prior_data=torch.stack(priors, dim=1) if record_prior else None,
     )

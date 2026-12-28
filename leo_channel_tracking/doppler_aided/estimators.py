@@ -44,6 +44,7 @@ class EstimatorResult:
     h_iter_history: Optional[List[torch.Tensor]] = None   # per-iteration CSI (EM Fig. 1a)
     nu_iter_history: Optional[List[torch.Tensor]] = None  # per-iteration Doppler (EM)
     h_prior_data: Optional[torch.Tensor] = None  # Native channel before each data decision
+    feedback_data: Optional[torch.Tensor] = None  # Actual Kalman update symbols, when auditing
 
 
 def make_legendre_projector(frame_length: int, device: str) -> torch.Tensor:
@@ -309,6 +310,7 @@ def kalman_beamspace_tracker(
         h_chunks = [stage1.h_pred_all[:, :S].to(cdtype)]
         syms_hat_list = []
         priors = []
+        feedback = []
 
         for s in range(S, S_tot):
             y_s = y64[:, s : s + 1]  # [N, 1]
@@ -338,6 +340,8 @@ def kalman_beamspace_tracker(
             else:
                 d_fb = x_det
 
+            if record_prior:
+                feedback.append(d_fb)
             h_hat_T, P_curr, _, _, _ = kalman_step(
                 h_hat_T, P_curr, y_s.unsqueeze(-1), d_fb.unsqueeze(-1), transition, Q_use, R_sym
             )
@@ -351,6 +355,7 @@ def kalman_beamspace_tracker(
             h_hat_all=h_hat_all.to(y_tilde.dtype),
             nu_hat_hz=nu_refined,
             h_prior_data=torch.cat(priors, dim=1) if record_prior else None,
+            feedback_data=torch.cat(feedback, dim=1) if record_prior else None,
             syms_hat=syms_hat.to(y_tilde.dtype) if syms_hat is not None else None,
         )
 
