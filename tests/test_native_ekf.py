@@ -125,7 +125,7 @@ def test_combined_figure_exports(core_sample):
 
 def test_figure1_layout_and_measured_insets(core_sample):
     import matplotlib.pyplot as plt
-    from matplotlib.patches import Ellipse
+    from matplotlib.patches import Rectangle
 
     tmp_path, rows, timings, _ = core_sample
     env = json.loads((tmp_path/'environment.json').read_text())
@@ -134,30 +134,36 @@ def test_figure1_layout_and_measured_insets(core_sample):
     fig = make_figure(env, data, timings)
     try:
         top, bottom, right = fig.axes
-        assert len(fig.legends) == 1
+        assert not fig.legends
+        assert top.get_legend() is not None and bottom.get_legend() is not None
         assert top.get_position().y0 > bottom.get_position().y1
         assert top.get_position().x1 < right.get_position().x0
         assert right.get_position().y1 == pytest.approx(top.get_position().y1)
         assert right.get_position().y0 == pytest.approx(bottom.get_position().y0)
         for ax in (top, bottom):
             assert not ax.tables
-            ring, = [p for p in ax.patches if isinstance(p, Ellipse)]
+            box, = [p for p in ax.patches if isinstance(p, Rectangle)]
             inset, = ax.child_axes
             assert len(inset.lines) == 5
             originals = {line.get_color(): line.get_ydata()[:2] for line in ax.lines}
+            inset_colors = {line.get_color() for line in inset.lines}
             for line in ax.lines:
                 pts = ax.transData.transform(line.get_xydata())
-                assert ring.contains_points(pts[:2]).all()
-                assert not ring.contains_point(pts[2])
+                if line.get_color() in inset_colors:
+                    assert box.contains_points(pts[:2]).all()
+                assert not box.contains_point(pts[2])
             for line in inset.lines:
                 np.testing.assert_array_equal(line.get_xdata(), [-5., -2.5])
                 np.testing.assert_array_equal(line.get_ydata(), originals[line.get_color()])
-        assert len(right.child_axes) == len(METHODS)
-        for name, sub in zip(METHODS, right.child_axes):
-            expected = [r['median_ms'] for r in timings if r['method'] == name]
-            assert [bar.get_height() for bar in sub.patches] == pytest.approx(expected)
-            np.testing.assert_array_equal(sub.lines[0].get_xdata(), [-5., -2.5, 5.])
-            np.testing.assert_allclose(sub.lines[0].get_ydata(), expected)
+        assert not right.child_axes
+        assert not right.lines
+        assert right.yaxis_inverted()
+        assert len(right.patches) == len(METHODS)
+        expected = sorted(
+            float(np.median([float(r['median_ms']) for r in timings if r['method'] == name]))
+            for name in METHODS
+        )
+        assert [bar.get_width() for bar in right.patches] == pytest.approx(expected)
     finally:
         plt.close(fig)
 
