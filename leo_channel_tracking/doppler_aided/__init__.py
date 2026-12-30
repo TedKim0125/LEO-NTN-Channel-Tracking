@@ -1,4 +1,4 @@
-"""Stage 2 (Core Study): Paper 2 Data-Aided Channel & Doppler Estimation (Uncompensated Doppler)."""
+"""Estimators and channel model for the core experiment."""
 
 from .config import Paper2Config
 from .openntn_channel import OpenNTNPaper2Channel, Paper2Batch, generate_zadoff_chu_pilots
@@ -9,8 +9,6 @@ from .estimators import (
     Stage1Result,
     compute_doppler_mae,
     compute_nmse,
-    estimate_doppler_cb,
-    estimate_doppler_esprit,
     kalman_beamspace_tracker,
 )
 
@@ -24,8 +22,6 @@ __all__ = [
     "Stage1Result",
     "compute_doppler_mae",
     "compute_nmse",
-    "estimate_doppler_cb",
-    "estimate_doppler_esprit",
     "kalman_beamspace_tracker",
     "amplitude_phase_ekf",
 ]

@@ -45,9 +45,8 @@ class Paper2Config:
     num_bits_per_symbol: int = 4              # 16-QAM (N_xi = 16)
     num_pilots: int = 15                      # S = 15 Zadoff-Chu pilot OFDM symbols
     frame_length: int = 90                    # S_acute = 90 total OFDM symbols (75 data)
-    num_em_iters: int = 10                    # N_EM = 10
+    num_em_iters: int = 3                     # Core EM iteration budget
     snr_db_list: Tuple[float, ...] = (-5.0, -2.5, 0.0, 2.5, 5.0, 7.5, 10.0)
-    em_conv_snr_db: Tuple[float, ...] = (0.0, 5.0, 10.0)
 
     @property
     def num_rx_ant(self) -> int:

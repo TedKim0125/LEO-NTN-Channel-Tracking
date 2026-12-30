@@ -2,19 +2,18 @@
 from __future__ import annotations
 
 import csv
-from dataclasses import asdict
 import json
-from pathlib import Path
+import platform
 import time
+from dataclasses import asdict
+from importlib import metadata
+from pathlib import Path
 
 import numpy as np
 import torch
 
-from ..kalman.channel_wrapper import resolve_device
-from ..kalman.exp_kalman import _build_16qam_bit_lut, _syms_to_bits, collect_environment
 from .config import Paper2Config
 from .estimators import Paper2Estimators, kalman_beamspace_tracker
-from .exp_kalman_hypothesis import _hard_16qam_data
 from .openntn_channel import OpenNTNPaper2Channel
 from .residual_doppler import amplitude_phase_ekf, ut_differential_power
 
@@ -27,9 +26,71 @@ PERFECT = 'Perfect CSI'
 TRACKERS = ('DD-Kalman', 'PB-Kalman')
 
 
+def resolve_device(device_arg: str = "auto") -> str:
+    """Resolve compute device ('auto' -> 'cuda:0' if available else 'cpu')."""
+    if device_arg == "auto":
+        return "cuda:0" if torch.cuda.is_available() else "cpu"
+    if device_arg.startswith("cuda") and not torch.cuda.is_available():
+        raise RuntimeError(
+            f"Requested device '{device_arg}', but CUDA is not available in this environment."
+        )
+    return device_arg
+
+
+def _build_16qam_bit_lut(ch: OpenNTNPaper2Channel) -> torch.Tensor:
+    """Build exact [16, 4] bit lookup table aligned with `ch.xi_16qam` order."""
+    m = ch.cfg.num_bits_per_symbol
+    vals = torch.arange(1 << m, device=ch.device, dtype=torch.long)
+    bits_all = torch.stack([(vals >> (m - 1 - b)) & 1 for b in range(m)], dim=-1).to(ch.rdtype)
+    pts = ch.mapper(bits_all.reshape(1, -1)).reshape(-1).to(ch.cdtype)
+    idx_match = (ch.xi_16qam[:, None] - pts[None, :]).abs().argmin(dim=-1)
+    return bits_all[idx_match]
+
+
+def _syms_to_bits(x_hat: torch.Tensor, xi: torch.Tensor, bit_lut: torch.Tensor) -> torch.Tensor:
+    idx = (x_hat[:, :, None] - xi[None, None, :]).abs().argmin(dim=-1)
+    return bit_lut[idx]
+
+
+def collect_environment(device: str) -> dict[str, str]:
+    """Software / hardware environment used for the run."""
+    def _ver(pkg: str) -> str:
+        try:
+            return metadata.version(pkg)
+        except metadata.PackageNotFoundError:
+            return "n/a"
+
+    return {
+        "python": platform.python_version(),
+        "os": platform.platform(),
+        "cpu": platform.processor() or platform.machine(),
+        "torch": torch.__version__,
+        "sionna": _ver("sionna-no-rt") if _ver("sionna") == "n/a" else _ver("sionna"),
+        "openntn": _ver("openntn"),
+        "numpy": np.__version__,
+        "device": device,
+        "gpu": torch.cuda.get_device_name(0) if str(device).startswith("cuda") else "none",
+        "link_direction": "uplink symbol-by-symbol (2 GHz, 600 km, 16x16 UPA, K=10 UTs, OFDM 60 kHz, 16-QAM)",
+    }
+
+
+def _hard_16qam_data(
+    y_data: torch.Tensor,
+    h_data: torch.Tensor,
+    sigma_n2: torch.Tensor,
+    constellation: torch.Tensor,
+) -> torch.Tensor:
+    cdtype = torch.complex128
+    yd = y_data.to(cdtype)
+    hd = h_data.to(cdtype)
+    sig2 = sigma_n2.to(torch.float64)[:, None]
+    xi = constellation.to(device=y_data.device, dtype=cdtype)
+    x_eq = (hd.conj() / (hd.abs().square() + sig2)) * yd
+    return xi[(x_eq[:, :, None] - xi[None, None, :]).abs().argmin(dim=-1)]
+
+
 def core_config(backend):
-    """Keep the three-iteration budget local to this benchmark."""
-    return Paper2Config(channel_backend=backend, num_em_iters=3)
+    return Paper2Config(channel_backend=backend)
 
 
 def save_csv(path, rows):
@@ -68,16 +129,12 @@ class Observation:
         if name in KF:
             return kalman_beamspace_tracker(
                 self.y, self.xp, self.xd if name == 'GA-Kalman' else None, st,
-                self.r, self.xi, self.T, mode=KF[name], doppler_aided_a=True, record_prior=audit,
+                self.r, self.xi, self.T, mode=KF[name], record_prior=audit,
             )
         if name == 'EKF':
             return amplitude_phase_ekf(self.y, st, self.r, self.xi, self.cfg, self.beta,
                                        self.power, record_prior=audit)
         raise ValueError(f'Unknown estimator {name}')
-
-    def end_to_end(self, name):
-        """Timed path: from decoupled observations through hard decisions, including pilots."""
-        return self.estimate(name, self.pilot())
 
 
 def check_initialization(obs, st, dd, pb, ekf, audit):
@@ -98,7 +155,7 @@ def check_initialization(obs, st, dd, pb, ekf, audit):
         audit[key] = max(audit.get(key, 0.), diff)
     audit['dd_first_mismatch'] += int((dd.syms_hat[:, 0] != ekf.syms_hat[:, 0]).sum())
     audit['pb_vs_dd_first_mismatch'] += int((dd.syms_hat[:, 0] != pb.syms_hat[:, 0]).sum())
-    # Independently check each feedback symbol outside the timed code.
+    # Independently check each feedback symbol after estimation.
     pb_expected = obs.detect(st.h_pred_all)
     if not torch.equal(pb.feedback_data, pb_expected):
         raise ArithmeticError('PB-Kalman feedback differs from open-loop PB-MMSE decisions')
@@ -110,7 +167,7 @@ def check_initialization(obs, st, dd, pb, ekf, audit):
 
 
 def tracker_diagnostics(obs, batch, estimates):
-    """Post-hoc sums per data symbol for the two feedback paths, outside timing."""
+    """Post-hoc sums per data symbol for the two feedback paths."""
     truth = batch.h_true.reshape_as(obs.y)[:, obs.S:].cdouble()
     ref = truth.abs()
     totals = [ref.square().sum(0)]
@@ -141,15 +198,13 @@ def simulate(cfg, device, frames, batch_size, seed, out):
     stats = np.zeros((len(cfg.snr_db_list), len(labels), frames, 2))
     profiles = np.zeros((len(cfg.snr_db_list), 1 + 4*len(TRACKERS), cfg.num_data_symbols))
     energy = torch.cat([b.h_true.abs().square().double().sum((1, 2)) for b in batches]).cpu().numpy()
-    rows, checks, timing_cases = [], [], {}
+    rows, checks = [], []
     for i, snr in enumerate(cfg.snr_db_list):
         t0 = time.perf_counter()
         audit = dict(snr_db=snr, symbols=0, dd_first_mismatch=0, pb_vs_dd_first_mismatch=0,
                      feedback_symbols_checked=0, pb_vs_dd_feedback_differences=0)
         for j, batch in enumerate(batches):
             obs = Observation(ch, batch, est, snr, powers[j])
-            if j == 0:
-                timing_cases[snr] = obs
             st = obs.pilot()
             sl = slice(j * batch_size, j * batch_size + obs.frames)
 
@@ -175,7 +230,9 @@ def simulate(cfg, device, frames, batch_size, seed, out):
             rows.append(dict(snr_db=snr, method=name, frames=frames,
                              channel_nmse=sse/energy.sum() if name != PERFECT else None,
                              bit_errors=int(nerr), bits=bit_count, ber=nerr/bit_count))
-        print(f'{rows[-len(labels)+labels.index("EM")]} ({time.perf_counter()-t0:.1f}s)', flush=True)
+        ekf = rows[-len(labels) + labels.index('EKF')]
+        print(f"SNR {snr:5.1f} dB | EKF NMSE {ekf['channel_nmse']:.6g} | "
+              f"BER {ekf['ber']:.6g} ({time.perf_counter()-t0:.1f}s)", flush=True)
     save_csv(out / 'accuracy.csv', rows)
     save_csv(out / 'verification.csv', checks)
     np.savez_compressed(out / 'paired.npz', snr=cfg.snr_db_list, methods=labels,
@@ -185,34 +242,6 @@ def simulate(cfg, device, frames, batch_size, seed, out):
                         profile_amplitude_sse=profiles[:, 2::4],
                         profile_feedback_errors=profiles[:, 3::4].astype(int),
                         profile_phase_over_45=profiles[:, 4::4].astype(int))
-    return rows, timing_cases
-
-
-@torch.no_grad()
-def benchmark(cases, seed, out, repeats=11):
-    """Time the first matched batch at each SNR. Shuffle all method/SNR pairs per round."""
-    rng = np.random.default_rng(seed)
-    pairs = [(snr, method) for snr in cases for method in METHODS]
-    times = {k: [] for k in pairs}
-    for trial in range(-2, repeats):
-        for index in rng.permutation(len(pairs)):
-            snr, name = pairs[index]
-            case = cases[snr]
-            if case.y.is_cuda:
-                torch.cuda.synchronize(case.y.device)
-            start = time.perf_counter_ns()
-            case.end_to_end(name)
-            if case.y.is_cuda:
-                torch.cuda.synchronize(case.y.device)
-            elapsed = (time.perf_counter_ns() - start) * 1e-6 / case.frames
-            if trial >= 0:
-                times[snr, name].append(elapsed)
-    rows = []
-    for (snr, name), samples in times.items():
-        q1, median, q3 = np.percentile(samples, [25, 50, 75])
-        rows.append(dict(method=name, snr_db=snr, batch_frames=cases[snr].frames, median_ms=median,
-                         q1_ms=q1, q3_ms=q3, **{f'ms_{i+1}': v for i, v in enumerate(samples)}))
-    save_csv(out / 'runtime.csv', rows)
     return rows
 
 
@@ -223,13 +252,11 @@ def run(mode, device, backend, seed):
     out = OUT / f'{mode}_{backend}_seed{seed}'
     out.mkdir(parents=True, exist_ok=True)
     env = dict(collect_environment(device), config=asdict(cfg), seed=seed, frames=frames,
-               batch_size=batch, threads=torch.get_num_threads(), base_commit='aa8dbfd',
+               batch_size=batch, threads=torch.get_num_threads(),
                linear_kf=dict(transition='exp(j*2*pi*nu_PB*T)', modes=KF,
                               ber='one-step prior decisions', initial_symbol=cfg.num_pilots))
     (out / 'environment.json').write_text(json.dumps(env, indent=2), encoding='utf-8')
-    _, cases = simulate(cfg, device, frames, batch, seed, out)
-    print('Timing all methods at all SNRs', flush=True)
-    benchmark(cases, seed, out)
+    simulate(cfg, device, frames, batch, seed, out)
     from .plot_core import render
-    render(out)
-    print(f'Saved {out}')
+    figures = render(out)
+    print(f'Saved data to {out} and Figure 1 to {figures}')

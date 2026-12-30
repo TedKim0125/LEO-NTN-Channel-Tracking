@@ -11,7 +11,7 @@ from leo_channel_tracking.doppler_aided import (
     Paper2Config, Stage1Result, amplitude_phase_ekf, estimators,
 )
 from leo_channel_tracking.doppler_aided.exp_core import (
-    METHODS, PERFECT, TRACKERS, simulate, benchmark, core_config,
+    METHODS, PERFECT, TRACKERS, simulate, Observation, core_config,
 )
 from leo_channel_tracking.doppler_aided.plot_core import make_figure, render
 
@@ -74,15 +74,27 @@ def core_sample(tmp_path_factory):
     tmp_path = tmp_path_factory.mktemp('ekf_core')
     cfg = core_config('paper2_analytic')
     cfg.snr_db_list = (5.,)
-    rows, cases = simulate(cfg, 'cpu', 3, 2, 19, tmp_path)
-    checks = benchmark(cases, 42, tmp_path, repeats=2)
+    rows = simulate(cfg, 'cpu', 3, 2, 19, tmp_path)
     env = dict(config=asdict(cfg), frames=3, batch_size=2, device='cpu', threads=1)
     (tmp_path/'environment.json').write_text(json.dumps(env))
-    return tmp_path, rows, checks, cases[5.]
+    return tmp_path, rows
+
+
+@pytest.fixture(scope='module')
+def observation():
+    from leo_channel_tracking.doppler_aided import OpenNTNPaper2Channel, Paper2Estimators
+    from leo_channel_tracking.doppler_aided.residual_doppler import ut_differential_power
+
+    cfg = core_config('paper2_analytic')
+    ch = OpenNTNPaper2Channel(cfg, device='cpu', seed=19)
+    batch = ch.sample_batch(2)
+    est = Paper2Estimators(cfg.num_pilots, cfg.frame_length, cfg.ofdm_symbol_duration_s,
+                           ch.xi_16qam, device='cpu')
+    return Observation(ch, batch, est, 5., ut_differential_power(ch, batch.elev_deg).flatten())
 
 
 def test_core_counts_and_identical_controls(core_sample):
-    tmp_path, rows, checks, _ = core_sample
+    tmp_path, rows = core_sample
     measured = {row['method']: row for row in rows}
     assert set(measured) == {'EKF', 'DD-Kalman', 'PB-Kalman', 'DD-MMSE', 'EM', 'GA-Kalman', 'Perfect CSI'}
     assert measured[PERFECT]['channel_nmse'] is None
@@ -111,12 +123,10 @@ def test_core_counts_and_identical_controls(core_sample):
     assert float(audit['pb_vs_dd_first_prior']) == 0
     assert int(audit['pb_vs_dd_feedback_differences']) > 0
     assert float(audit['first_prior_vs_dd']) < 1e-12
-    assert {r['method'] for r in checks} == set(METHODS)
-    assert all(0 < r['q1_ms'] <= r['median_ms'] <= r['q3_ms'] for r in checks)
 
 
 def test_combined_figure_exports(core_sample):
-    tmp_path, _, _, _ = core_sample
+    tmp_path, _ = core_sample
     render(tmp_path)
     figures = [f for f in tmp_path.iterdir() if f.suffix in ('.pdf', '.svg', '.png')]
     assert {f.name for f in figures} == {'figure1.png', 'figure1.pdf', 'figure1.svg'}
@@ -127,63 +137,43 @@ def test_figure1_layout_and_measured_insets(core_sample):
     import matplotlib.pyplot as plt
     from matplotlib.patches import Rectangle
 
-    tmp_path, rows, timings, _ = core_sample
+    tmp_path, rows = core_sample
     env = json.loads((tmp_path/'environment.json').read_text())
     data = [dict(r, snr_db=db) for db in (-5., -2.5, 5.) for r in rows]
-    timings = [dict(r, snr_db=db) for db in (-5., -2.5, 5.) for r in timings]
-    fig = make_figure(env, data, timings)
+    fig = make_figure(env, data)
     try:
-        top, bottom, right = fig.axes
-        assert not fig.legends
-        assert top.get_legend() is not None and bottom.get_legend() is not None
+        top, bottom = fig.axes
         assert top.get_position().y0 > bottom.get_position().y1
-        assert top.get_position().x1 < right.get_position().x0
-        assert right.get_position().y1 == pytest.approx(top.get_position().y1)
-        assert right.get_position().y0 == pytest.approx(bottom.get_position().y0)
+        fig.canvas.draw()
         for ax in (top, bottom):
-            assert not ax.tables
+            assert ax.get_legend() is not None
             box, = [p for p in ax.patches if isinstance(p, Rectangle)]
             inset, = ax.child_axes
-            assert len(inset.lines) == 5
-            originals = {line.get_color(): line.get_ydata()[:2] for line in ax.lines}
-            inset_colors = {line.get_color() for line in inset.lines}
-            for line in ax.lines:
-                pts = ax.transData.transform(line.get_xydata())
-                if line.get_color() in inset_colors:
-                    assert box.contains_points(pts[:2]).all()
-                assert not box.contains_point(pts[2])
-            for line in inset.lines:
-                np.testing.assert_array_equal(line.get_xdata(), [-5., -2.5])
-                np.testing.assert_array_equal(line.get_ydata(), originals[line.get_color()])
-        assert not right.child_axes
-        assert not right.lines
-        assert right.yaxis_inverted()
-        assert len(right.patches) == len(METHODS)
-        expected = sorted(
-            float(np.median([float(r['median_ms']) for r in timings if r['method'] == name]))
-            for name in METHODS
-        )
-        assert [bar.get_width() for bar in right.patches] == pytest.approx(expected)
+            np.testing.assert_allclose(
+                ax.transData.transform(inset.viewLim.get_points()),
+                box.get_window_extent().get_points(),
+            )
+            assert inset.get_yscale() == ax.get_yscale()
+            assert -2.5 < inset.get_xlim()[1] < 5.
+            for main, detail in zip(ax.lines, inset.lines, strict=True):
+                np.testing.assert_array_equal(main.get_xydata(), detail.get_xydata())
     finally:
         plt.close(fig)
 
 
-def test_em_uses_third_iteration_for_accuracy_and_timing(core_sample):
-    _, _, _, obs = core_sample
+def test_em_uses_third_iteration_for_accuracy(observation):
+    obs = observation
     assert obs.cfg.num_em_iters == core_config('openntn_cdl').num_em_iters == 3
     st = obs.pilot()
     path = obs.est.stage2_em(obs.y, obs.xp, st, obs.r, num_iters=4, record_history=True)
     assert not torch.equal(path.h_iter_history[2], path.h_iter_history[3])
     result = obs.estimate('EM', st)
-    timed = obs.end_to_end('EM')
     torch.testing.assert_close(result.h_hat_all, path.h_iter_history[2], atol=0, rtol=0)
-    torch.testing.assert_close(timed.h_hat_all, result.h_hat_all, atol=0, rtol=0)
-    assert torch.equal(timed.syms_hat, result.syms_hat)
 
 
-def test_pb_and_dd_change_only_feedback(core_sample, monkeypatch):
+def test_pb_and_dd_change_only_feedback(observation, monkeypatch):
     """Inspect the symbols and system matrices at the Kalman step itself."""
-    _, _, _, obs = core_sample
+    obs = observation
     st = obs.pilot()
     step = estimators.kalman_step
     calls = []

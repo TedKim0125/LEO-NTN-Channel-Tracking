@@ -44,18 +44,12 @@
       5.0,
       7.5,
       10.0
-    ],
-    "em_conv_snr_db": [
-      0.0,
-      5.0,
-      10.0
     ]
   },
   "seed": 42,
   "frames": 1000,
   "batch_size": 50,
   "threads": 1,
-  "base_commit": "aa8dbfd",
   "linear_kf": {
     "transition": "exp(j*2*pi*nu_PB*T)",
     "modes": {

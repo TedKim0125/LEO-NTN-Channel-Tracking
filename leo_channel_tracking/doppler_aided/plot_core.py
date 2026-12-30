@@ -1,4 +1,8 @@
-"""Figure 1: two SNR sweeps with academic low-SNR zoom insets and a sorted runtime bar chart."""
+"""Figure 1. Channel NMSE and BER with linked low-SNR insets.
+
+Run python -m leo_channel_tracking.doppler_aided.plot_core results/core/full_openntn_cdl_seed42
+to redraw from accuracy.csv and environment.json.
+"""
 from __future__ import annotations
 
 import csv
@@ -10,10 +14,10 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 from matplotlib.lines import Line2D
 from matplotlib.patches import ConnectionPatch, Rectangle
-from matplotlib.ticker import AutoMinorLocator, FixedLocator, LogLocator, MaxNLocator, NullFormatter
+from matplotlib.ticker import FixedLocator, LogLocator, MaxNLocator, NullFormatter
 import numpy as np
 
-from .exp_core import METHODS, PERFECT
+PERFECT = 'Perfect CSI'
 
 INK = '#111111'
 GRID_MAJOR = '#C8C8C8'
@@ -36,12 +40,12 @@ def read(path):
         return list(csv.DictReader(f))
 
 
-def plot_options(name, small=False):
+def plot_options(name):
     color, marker, style = STYLES[name]
     strong = name in ('EKF', 'DD-Kalman')
-    lw = (2.15 if strong else 1.80) if small else (2.75 if strong else 2.20)
-    ms = (5.5 if small else 7.3) + (1.5 if name == PERFECT else 0.0)
-    mew = 1.45 if small else 1.75
+    lw = 2.75 if strong else 2.20
+    ms = 7.3 + (1.5 if name == PERFECT else 0.0)
+    mew = 1.75
     mfc = color if name == 'EKF' else 'white'
     return dict(
         color=color,
@@ -55,9 +59,10 @@ def plot_options(name, small=False):
     )
 
 
-def style_ieee_axes(ax, title=None, grid_axis='both'):
+def style_ieee_axes(ax, title):
     if title:
-        ax.set_title(title, loc='left', weight='bold', fontsize=13.5, pad=9, color=INK)
+        # Anchor at the bottom spine and leave room for the ticks and SNR label.
+        ax.set_title(title, loc='center', y=0, pad=-48, weight='bold', fontsize=13.5, color=INK)
     ax.set_axisbelow(True)
     for spine in ax.spines.values():
         spine.set_visible(True)
@@ -87,8 +92,8 @@ def style_ieee_axes(ax, title=None, grid_axis='both'):
         width=0.85,
         colors=INK,
     )
-    ax.grid(True, which='major', axis=grid_axis, linestyle='-', linewidth=0.75, color=GRID_MAJOR)
-    ax.grid(True, which='minor', axis=grid_axis, linestyle=':', linewidth=0.65, color=GRID_MINOR)
+    ax.grid(True, which='major', linestyle='-', linewidth=0.75, color=GRID_MAJOR)
+    ax.grid(True, which='minor', linestyle=':', linewidth=0.65, color=GRID_MINOR)
 
 
 def add_indoor_legend(ax, names, num_em_iters, loc='lower left', ncol=1):
@@ -120,26 +125,22 @@ def add_indoor_legend(ax, names, num_em_iters, loc='lower left', ncol=1):
     return leg
 
 
-def low_snr_zoom(ax, snr, values, ber):
-    """Academic rectangular zoom box with crisp dashed connectors for negative SNRs."""
-    keep = snr < 0
-    if not keep.any():
+def low_snr_zoom(ax, ber, scale):
+    """Magnify the boxed region using the parent paths, including outgoing segments."""
+    # Only the non-oracle points define the window. Draw every curve that crosses it.
+    transform = ax.transData - ax.transAxes
+    points = []
+    for line in ax.lines:
+        if line.get_label() not in ('GA-Kalman', PERFECT):
+            xy = line.get_xydata()
+            points.append(xy[xy[:, 0] < 0])
+    if not any(len(group) for group in points):
         return
-    x = snr[keep]
-    focus = {n: y[keep] for n, y in values.items() if n not in ('GA-Kalman', PERFECT)}
-    if not focus:
-        return
-
-    all_focus = np.concatenate(list(focus.values()))
-    lo, hi = float(np.min(all_focus)), float(np.max(all_focus))
-    span_x = float(np.ptp(x)) or 1.0
-    span_y = (hi - lo) or (0.1 * hi if hi > 0 else 0.1)
-
-    # Tight bounding rectangle in visual axes coordinates around non-oracle points
-    trans = ax.transData - ax.transAxes
-    pts = np.vstack([trans.transform(np.c_[x, y]) for y in focus.values()])
-    ax_x0, ax_y0 = pts.min(axis=0) - np.array([0.020, 0.024])
-    ax_x1, ax_y1 = pts.max(axis=0) + np.array([0.020, 0.024])
+    xy = np.vstack(points)
+    pts = transform.transform(xy)
+    padding = np.array([0.020, 0.024])
+    ax_x0, ax_y0 = np.maximum(0, pts.min(axis=0) - padding)
+    ax_x1, ax_y1 = np.minimum(1, pts.max(axis=0) + padding)
     box = Rectangle(
         (ax_x0, ax_y0),
         ax_x1 - ax_x0,
@@ -164,14 +165,22 @@ def low_snr_zoom(ax, snr, values, ber):
 
     zoom = ax.inset_axes(rect, zorder=10)
     zoom.set_facecolor('white')
-    x_pad = 0.17 * span_x
-    y_pad = 0.14 * span_y
-    zoom.set_xlim(x.min() - x_pad, x.max() + x_pad)
-    zoom.set_ylim(max(0.0, lo - y_pad), hi + y_pad)
+    zoom.set_yscale(**scale)
+    (x0, y0), (x1, y1) = transform.inverted().transform(box.get_bbox().get_points())
+    zoom.set_xlim(x0, x1)
+    zoom.set_ylim(y0, y1)
+    x = np.unique(xy[:, 0])
     zoom.set_xticks(x, [f'{v:g}'.replace('-', '−') for v in x])
-    zoom.yaxis.set_major_locator(MaxNLocator(nbins=5, min_n_ticks=3, steps=[1, 2, 2.5, 4, 5, 10]))
-    zoom.xaxis.set_minor_locator(AutoMinorLocator(2))
-    zoom.yaxis.set_minor_locator(AutoMinorLocator(2))
+    # Leave room at the corners for the dashed connectors, in screen coordinates.
+    ticks = MaxNLocator(nbins=5, steps=[1, 2, 2.5, 4, 5, 10]).tick_values(y0, y1)
+    positions = (zoom.transData - zoom.transAxes).transform(
+        np.column_stack((np.full_like(ticks, x0), ticks))
+    )[:, 1]
+    ticks = ticks[(positions > 0.08) & (positions < 0.92)]
+    zoom.set_yticks(ticks, [f'{v:g}' for v in ticks])
+    zoom.xaxis.set_minor_locator(FixedLocator((x[1:] + x[:-1]) / 2))
+    zoom.yaxis.set_minor_locator(FixedLocator((ticks[1:] + ticks[:-1]) / 2))
+    zoom.yaxis.set_minor_formatter(NullFormatter())
 
     for spine in zoom.spines.values():
         spine.set_visible(True)
@@ -205,8 +214,14 @@ def low_snr_zoom(ax, snr, values, ber):
     zoom.grid(True, which='major', linestyle='-', linewidth=0.6, color=GRID_MAJOR)
     zoom.grid(True, which='minor', linestyle=':', linewidth=0.5, color=GRID_MINOR)
 
-    for name, y in focus.items():
-        zoom.plot(x, y, **plot_options(name, small=True))
+    for source in ax.lines:
+        # Preserve all vertices, marker styles and layer order. Only the viewport changes.
+        line = Line2D(*source.get_data())
+        line.update_from(source)
+        line.set_zorder(source.get_zorder())
+        line.set_transform(zoom.transData)
+        line.set_clip_path(zoom.patch)
+        zoom.add_line(line)
 
     for xy_axes, xy_inset in anchors:
         con = ConnectionPatch(
@@ -226,14 +241,15 @@ def curves(ax, rows, metric, num_em_iters):
     ber = metric == 'ber'
     snr = np.array(sorted({float(r['snr_db']) for r in rows}))
     data = {(r['method'], float(r['snr_db'])): r for r in rows}
-    methods = (*METHODS, PERFECT) if ber else METHODS
+    methods = [name for name in STYLES if ber or name != PERFECT]
     values = {m: np.array([float(data[m, v][metric]) for v in snr]) for m in methods}
 
     style_ieee_axes(ax, '(b)  Bit Error Rate' if ber else '(a)  Channel NMSE')
     nbits = int(rows[0]['bits'])
 
     if ber and any((v == 0).any() for v in values.values()):
-        ax.set_yscale('symlog', linthresh=1 / nbits, linscale=0.65)
+        scale = dict(value='symlog', linthresh=1 / nbits, linscale=0.65)
+        ax.set_yscale(**scale)
         min_exp = int(np.ceil(np.log10(1 / nbits)))
         exponents = np.arange(min_exp, 1)
         ax.set_yticks([0.0, *(10.0 ** exponents)], ['0', *(rf'$10^{{{e}}}$' for e in exponents)])
@@ -247,7 +263,8 @@ def curves(ax, rows, metric, num_em_iters):
         ax.yaxis.set_minor_formatter(NullFormatter())
         ax.set_ylim(-0.25 / nbits, 1.15)
     else:
-        ax.set_yscale('log')
+        scale = dict(value='log')
+        ax.set_yscale(**scale)
         ax.yaxis.set_major_locator(LogLocator(base=10.0, numticks=10))
         ax.yaxis.set_minor_locator(LogLocator(base=10.0, subs=np.arange(2, 10) * 0.1, numticks=100))
         ax.yaxis.set_minor_formatter(NullFormatter())
@@ -265,101 +282,46 @@ def curves(ax, rows, metric, num_em_iters):
     ax.set_ylabel('BER' if ber else 'NMSE', fontsize=12.0, labelpad=5, color=INK)
 
     for name, vals in values.items():
-        ax.plot(snr, vals, **plot_options(name))
+        ax.plot(snr, vals, label=name, **plot_options(name))
 
     add_indoor_legend(ax, methods, num_em_iters, loc='lower left', ncol=1)
-    low_snr_zoom(ax, snr, values, ber)
+    low_snr_zoom(ax, ber, scale)
 
 
-def runtime(ax, rows, num_em_iters):
-    """Horizontal bar chart sorted from shortest runtime (top) to longest (bottom)."""
-    names = [m for m in METHODS if any(r['method'] == m for r in rows)]
-    medians = {
-        name: float(np.median([float(r['median_ms']) for r in rows if r['method'] == name]))
-        for name in names
-    }
-    ordered = sorted(names, key=lambda m: (medians[m], METHODS.index(m)))
-    vals = np.array([medians[m] for m in ordered])
-    y_pos = np.arange(len(ordered))
-    colors = [STYLES[m][0] for m in ordered]
-    labels = [f'EM ({num_em_iters} iters)' if m == 'EM' else m for m in ordered]
-
-    style_ieee_axes(ax, '(c)  Runtime (ms/frame)', grid_axis='x')
-    ax.xaxis.set_major_locator(MaxNLocator(5))
-    ax.xaxis.set_minor_locator(AutoMinorLocator(2))
-    ax.yaxis.set_minor_locator(FixedLocator([]))
-    ax.tick_params(axis='y', which='both', left=True, right=False, length=3.5)
-
-    bars = ax.barh(
-        y_pos,
-        vals,
-        height=0.45,
-        color=colors,
-        alpha=0.86,
-        edgecolor=INK,
-        linewidth=1.05,
-        zorder=4,
-    )
-    ax.set_yticks(y_pos, labels)
-    for tick, name in zip(ax.get_yticklabels(), ordered):
-        if name == 'EKF':
-            tick.set_weight('bold')
-            tick.set_color(STYLES['EKF'][0])
-
-    ax.invert_yaxis()
-    xmax = float(vals.max()) if len(vals) else 1.0
-    ax.set_xlim(0.0, xmax * 1.25)
-    ax.set_ylim(len(ordered) - 0.35, -0.65)
-    ax.set_xlabel('Runtime (ms/frame)', fontsize=12.0, labelpad=5, color=INK)
-
-    for bar, val, name in zip(bars, vals, ordered):
-        txt = f'{val:.3f}' if val < 0.1 else f'{val:.2f}'
-        ax.text(
-            val + xmax * 0.022,
-            bar.get_y() + bar.get_height() / 2.0,
-            f'{txt} ms',
-            va='center',
-            ha='left',
-            fontsize=10.2,
-            weight='bold' if name == 'EKF' else 'normal',
-            color=STYLES['EKF'][0] if name == 'EKF' else INK,
-            zorder=5,
-        )
-
-
-def make_figure(env, rows, timings):
-    cfg = env['config']
-    num_em_iters = cfg.get('num_em_iters', 3)
-    fig = plt.figure(figsize=(14.5, 8.6), facecolor='white')
-    top = fig.add_axes([0.070, 0.558, 0.505, 0.382])
-    bottom = fig.add_axes([0.070, 0.082, 0.505, 0.382])
-    right = fig.add_axes([0.685, 0.082, 0.288, 0.858])
-
+def make_figure(env, rows):
+    num_em_iters = env['config'].get('num_em_iters', 3)
+    fig, (top, bottom) = plt.subplots(2, 1, figsize=(8.75, 8.6), facecolor='white')
+    fig.subplots_adjust(left=0.116, right=0.953, bottom=0.11, top=0.976, hspace=0.30)
     curves(top, rows, 'channel_nmse', num_em_iters)
     curves(bottom, rows, 'ber', num_em_iters)
-    runtime(right, timings, num_em_iters)
     return fig
 
 
 def render(out):
     out = Path(out)
+    # Keep quick runs and alternative seeds separate from the published figure.
+    root = Path(__file__).resolve().parents[2]
+    canonical = root / 'results' / 'core' / 'full_openntn_cdl_seed42'
+    figures = root / 'figure' if out.resolve() == canonical else out
+    figures.mkdir(parents=True, exist_ok=True)
     env = json.loads((out / 'environment.json').read_text(encoding='utf-8'))
     with plt.rc_context({
         'font.family': 'serif',
-        'font.serif': ['Times New Roman', 'DejaVu Serif'],
+        'font.serif': ['Times New Roman', 'Liberation Serif', 'DejaVu Serif'],
         'mathtext.fontset': 'stix',
         'pdf.fonttype': 42,
         'svg.fonttype': 'none',
         'svg.hashsalt': 'figure1',
         'axes.unicode_minus': True,
     }):
-        fig = make_figure(env, read(out / 'accuracy.csv'), read(out / 'runtime.csv'))
+        fig = make_figure(env, read(out / 'accuracy.csv'))
         try:
-            fig.savefig(out / 'figure1.png', dpi=300)
-            fig.savefig(out / 'figure1.pdf', metadata={'CreationDate': None})
-            fig.savefig(out / 'figure1.svg', metadata={'Date': None})
+            fig.savefig(figures / 'figure1.png', dpi=300)
+            fig.savefig(figures / 'figure1.pdf', metadata={'CreationDate': None})
+            fig.savefig(figures / 'figure1.svg', metadata={'Date': None})
         finally:
             plt.close(fig)
+    return figures
 
 
 if __name__ == '__main__':

@@ -11,8 +11,6 @@ from leo_channel_tracking.doppler_aided.estimators import (
     Paper2Estimators,
     compute_doppler_mae,
     compute_nmse,
-    estimate_doppler_cb,
-    estimate_doppler_esprit,
     kalman_beamspace_tracker,
     make_legendre_projector,
 )
@@ -77,7 +75,7 @@ def test_estimators_and_symbol_kalman_ekf_hierarchy():
 
     st1 = est.stage1_pb_mmse(y_flat, xp_flat, s2_flat)
     res_dd = est.stage2_dd_mmse(y_flat, xp_flat, st1, s2_flat)
-    res_em = est.stage2_em(y_flat, xp_flat, st1, s2_flat, num_iters=6, record_history=True)
+    res_em = est.stage2_em(y_flat, xp_flat, st1, s2_flat, num_iters=cfg.num_em_iters, record_history=True)
 
     nmse_pb = compute_nmse(h_ref, st1.h_pred_all)
     nmse_dd = compute_nmse(h_ref, res_dd.h_hat_all)
@@ -89,10 +87,7 @@ def test_estimators_and_symbol_kalman_ekf_hierarchy():
 
     mae_pb = compute_doppler_mae(nu_ref, st1.nu_hat_hz, T_sd)
     mae_em = compute_doppler_mae(nu_ref, res_em.nu_hat_hz, T_sd)
-    nu_cb = estimate_doppler_cb(st1.h_pilot_mmse, T_sd)
-    nu_esp = estimate_doppler_esprit(st1.h_pilot_mmse, T_sd)
     assert mae_em < mae_pb
-    assert torch.isfinite(nu_cb).all() and torch.isfinite(nu_esp).all()
 
     # Symbol-by-symbol Doppler-aware trackers: PB-Kalman, DD-Kalman, GA-Kalman, and EKF
     res_pb_kf = kalman_beamspace_tracker(y_flat, xp_flat, None, st1, s2_flat, ch.xi_16qam, T_sd, mode="pb_kalman")

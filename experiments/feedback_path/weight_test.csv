@@ -1,6 +1,0 @@
-snr_db,mode,first_errors,first_with_followup,later_positions,later_errors,next_errors,wrong_to_correct,correct_to_wrong,affected_frames
-5.0,skip_mean,722,714,27655,349,5,249,6,113
-5.0,half_gain,722,714,27655,429,8,169,6,126
-5.0,normal,722,714,27655,592,17,0,0,147
-5.0,full_observation,722,714,27655,12424,316,8,11840,592
-5.0,oracle_first_feedback,722,714,27655,234,1,362,4,96

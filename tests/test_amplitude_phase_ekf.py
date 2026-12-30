@@ -1,11 +1,10 @@
-"""Regression tests for the symbol-by-symbol EKF and unified benchmark reporting."""
+"""Regression tests for the symbol-by-symbol EKF."""
 
 import numpy as np
 import pytest
 import torch
 
 from leo_channel_tracking.doppler_aided import Paper2Config, Stage1Result, amplitude_phase_ekf
-from leo_channel_tracking.doppler_aided import exp_kalman_hypothesis as experiment
 
 
 def _link():
@@ -78,34 +77,3 @@ def test_ekf_future_payload_cannot_change_earlier_decisions():
     assert base.nu_hat_hz.item() > 12_000
     with pytest.raises(ValueError):
         amplitude_phase_ekf(y, *args, rho_omega=1.1)
-
-
-def test_paired_ekf_reports(tmp_path, monkeypatch):
-    cfg = Paper2Config(channel_backend="paper2_analytic", snr_db_list=(5.0,))
-    monkeypatch.setattr(experiment, "plot_hypothesis_figures", lambda *a, **kw: None)
-    result = experiment.run_hypothesis_ablation(cfg, "cpu", 2, 2, 45, tmp_path)
-    rows = list(experiment._comparison_rows(result, cfg, 20))
-    assert len(rows) == 10
-    methods = [row["method"] for row in rows]
-    assert methods == [
-        "PB-MMSE",
-        "PB-Kalman",
-        "DD-MMSE",
-        "Soft-EM · 1 iter",
-        "Soft-EM · 3 iters",
-        "Soft-EM · 5 iters",
-        "Soft-EM · 10 iters",
-        "DD-Kalman",
-        "GA-Kalman",
-        "EKF",
-    ]
-    assert not any(tag in m for m in methods for tag in ("SB-Kalman", "BB-Kalman", "B="))
-    for row in rows:
-        assert row["ber"] == pytest.approx(row["bit_errors"] / 6000)
-        assert row["ser"] == pytest.approx(row["symbol_errors"] / 1500)
-    summary_text = (tmp_path / "kalman_hypothesis_summary.csv").read_text()
-    tracking_text = (tmp_path / "tracking_comparison.csv").read_text()
-    assert "nmse_ekf" in summary_text and "nmse_pb_kalman" in summary_text and "nmse_dd_kalman" in summary_text
-    assert "EKF" in tracking_text and "SB-Kalman" not in tracking_text and "BB-Kalman" not in tracking_text
-    assert result["sym5db_ekf"].shape == (90,)
-    assert np.isfinite(result["nmse_ekf"]).all()
